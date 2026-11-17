@@ -13,10 +13,25 @@ use std::{
 // One transaction queue per process. No operation can run inside another one's transaction.
 enum Backend {
     Duck(duckdb::Connection),
-    Pg(Box<postgres::Client>),
+    Pg(Option<Box<postgres::Client>>),
 }
 pub struct Engine {
     backend: Backend,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let Backend::Pg(slot) = &mut self.backend else {
+            return;
+        };
+        let Some(client) = slot.take() else {
+            return;
+        };
+        // Client::drop calls its private runtime. That panics on the process runtime.
+        let _ = std::thread::Builder::new()
+            .name("yakuma-pg-drop".into())
+            .spawn(move || drop(client))
+            .map(|t| t.join());
+    }
 }
 impl Engine {
     fn execute(&mut self, sql: &str, params: &[String]) -> Result<()> {
@@ -26,20 +41,22 @@ impl Engine {
                     params.iter().map(|s| s as &dyn duckdb::ToSql).collect();
                 c.execute(sql, refs.as_slice())?;
             }
-            Backend::Pg(c) => {
+            Backend::Pg(Some(c)) => {
                 let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = params
                     .iter()
                     .map(|s| s as &(dyn postgres::types::ToSql + Sync))
                     .collect();
                 c.execute(&pg_sql(sql), &refs)?;
             }
+            Backend::Pg(None) => return Err(anyhow::anyhow!("PostgreSQL client is closed")),
         }
         Ok(())
     }
     fn batch(&mut self, sql: &str) -> Result<()> {
         match &mut self.backend {
             Backend::Duck(c) => c.execute_batch(sql)?,
-            Backend::Pg(c) => c.batch_execute(sql)?,
+            Backend::Pg(Some(c)) => c.batch_execute(sql)?,
+            Backend::Pg(None) => return Err(anyhow::anyhow!("PostgreSQL client is closed")),
         }
         Ok(())
     }
@@ -52,7 +69,7 @@ impl Engine {
                 let rows = s.query_map(refs.as_slice(), |r| r.get(0))?;
                 Ok(rows.collect::<std::result::Result<_, _>>()?)
             }
-            Backend::Pg(c) => {
+            Backend::Pg(Some(c)) => {
                 let refs: Vec<&(dyn postgres::types::ToSql + Sync)> = params
                     .iter()
                     .map(|s| s as &(dyn postgres::types::ToSql + Sync))
@@ -62,6 +79,7 @@ impl Engine {
                     .map(|r| r.get(0))
                     .collect())
             }
+            Backend::Pg(None) => return Err(anyhow::anyhow!("PostgreSQL client is closed")),
         }
     }
     fn get<T: DeserializeOwned>(&mut self, ns: &str, id: &str) -> Result<Option<T>> {
@@ -360,12 +378,25 @@ pub struct Usage {
     pub cached: u64,
     pub output: u64,
 }
+fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> impl std::future::Future<Output = Result<T>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("yakuma-store".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .expect("store thread");
+    async move { rx.await.map_err(|_| anyhow::anyhow!("store thread failed"))? }
+}
+
 impl Store {
     pub async fn open(config: Database) -> Result<Self> {
-        tokio::task::spawn_blocking(move ||{
+        // postgres::Client owns a Tokio runtime. Calling it from this process
+        // runtime, including spawn_blocking, panics. Use a plain thread.
+        off_runtime(move || {
             let backend=match config {
                 Database::Duckdb(path)=>{if let Some(p)=path.parent(){std::fs::create_dir_all(p)?;private_dir(p)?;}Backend::Duck(duckdb::Connection::open(path)?)},
-                Database::Postgres(url)=>Backend::Pg(Box::new(postgres::Client::connect(&url,tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots()).map_err(|_|anyhow::anyhow!("Yakuma PostgreSQL connection failed"))?)),
+                Database::Postgres(url)=>Backend::Pg(Some(Box::new(postgres::Client::connect(&url,tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots()).map_err(|_|anyhow::anyhow!("Yakuma PostgreSQL connection failed"))?))),
             };
             let mut e=Engine{backend};
             if matches!(e.backend,Backend::Duck(_)){e.batch("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET threads=2")?;}
@@ -376,18 +407,18 @@ impl Store {
             }
             ensure!(e.query("SELECT identity FROM yakuma_meta WHERE version=1",&[])?.as_slice()==["DiscordYakuma"],"unknown Yakuma migration version/identity");
             Ok(Self(Arc::new(Mutex::new(e))))
-        }).await?
+        }).await
     }
     async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Engine) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let e = self.0.clone();
-        tokio::task::spawn_blocking(move || {
+        off_runtime(move || {
             let mut engine = e.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
             f(&mut engine)
         })
-        .await?
+        .await
     }
     pub async fn apply(&self, id: String, entry: Entry) -> Result<()> {
         self.run(move |e| e.tx(|e| e.apply(&id, &entry))).await
