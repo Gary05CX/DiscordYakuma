@@ -1,0 +1,107 @@
+{
+  "created": "2026-11-17 10:00 HKT (Asia/Hong_Kong, UTC+8) approximately",
+  "final": {
+    "preview-icon-circle-1024.jpg": {
+      "path": "/workspace/yakuma-branding/final/preview-icon-circle-1024.jpg",
+      "bytes": 307792,
+      "sha256": "eb4105291193463d44335dec7d533b476a3f88fb174e79448e49667bb8e35bc8",
+      "size": [
+        1024,
+        1024
+      ],
+      "format": "JPEG"
+    },
+    "preview-icon-circle-128.jpg": {
+      "path": "/workspace/yakuma-branding/final/preview-icon-circle-128.jpg",
+      "bytes": 8987,
+      "sha256": "693d182a1925a560dac975e769dbc7a566714884840c8956d2fe9f0df9de420a",
+      "size": [
+        128,
+        128
+      ],
+      "format": "JPEG"
+    },
+    "preview-icon-circle-64.jpg": {
+      "path": "/workspace/yakuma-branding/final/preview-icon-circle-64.jpg",
+      "bytes": 3250,
+      "sha256": "b838098b372ab7d4dadfa79142d2f555f055daf99f151b44fc87924252678a4c",
+      "size": [
+        64,
+        64
+      ],
+      "format": "JPEG"
+    },
+    "yakuma-banner-1360x480.png": {
+      "path": "/workspace/yakuma-branding/final/yakuma-banner-1360x480.png",
+      "bytes": 658852,
+      "sha256": "49e9d6ad1ad5b37a14f9ffda6bbdbf285c411ac40ef552460c022cd1d07cda64",
+      "size": [
+        1360,
+        480
+      ],
+      "format": "PNG"
+    },
+    "yakuma-banner-680x240.png": {
+      "path": "/workspace/yakuma-branding/final/yakuma-banner-680x240.png",
+      "bytes": 197980,
+      "sha256": "fd5bff0fd3974cbd1a95b1b21d8557dc9ea739517fab042c0ae4fe08ca67c51c",
+      "size": [
+        680,
+        240
+      ],
+      "format": "PNG"
+    },
+    "yakuma-icon-1024.png": {
+      "path": "/workspace/yakuma-branding/final/yakuma-icon-1024.png",
+      "bytes": 1269639,
+      "sha256": "c98a6d69883e56140453d5cef3fd3c258d2465fa6197581dddf19487ed726cf9",
+      "size": [
+        1024,
+        1024
+      ],
+      "format": "PNG"
+    }
+  },
+  "sources": {
+    "yakuma-banner-source-1280x720.png": {
+      "path": "/workspace/yakuma-branding/sources/yakuma-banner-source-1280x720.png",
+      "bytes": 885727,
+      "sha256": "54cd8e790e4ff90eaa7175f67cadcb9c8509481f37e13b5e83b68cee631b85fb",
+      "size": [
+        1280,
+        720
+      ],
+      "format": "PNG"
+    },
+    "yakuma-banner-source.jpg": {
+      "path": "/workspace/yakuma-branding/sources/yakuma-banner-source.jpg",
+      "bytes": 245006,
+      "sha256": "c3d99459d61f00305c97eb9ae7fc4a15a83020a62497c147b22d77b9dc10751a",
+      "size": [
+        1280,
+        720
+      ],
+      "format": "JPEG"
+    },
+    "yakuma-icon-source-1024.png": {
+      "path": "/workspace/yakuma-branding/sources/yakuma-icon-source-1024.png",
+      "bytes": 1296627,
+      "sha256": "29df036b621de0b11b002d1d39327b9f1e854af716f90fba7906271707072915",
+      "size": [
+        1024,
+        1024
+      ],
+      "format": "PNG"
+    },
+    "yakuma-icon-source.jpg": {
+      "path": "/workspace/yakuma-branding/sources/yakuma-icon-source.jpg",
+      "bytes": 366663,
+      "sha256": "527b045f840b15ce814edec3809413c866b0a39edd21fd2efe2b89a523cb5c1d",
+      "size": [
+        1024,
+        1024
+      ],
+      "format": "JPEG"
+    }
+  }
+}

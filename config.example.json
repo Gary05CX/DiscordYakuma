@@ -1,0 +1,21 @@
+{
+  "rememberAllowedUserIds": [],
+  "llmProviders": [
+    {
+      "id": "xai",
+      "provider": "xai",
+      "baseUrl": "https://api.x.ai/v1",
+      "model": "grok-4.7"
+    }
+  ],
+  "modelDefaults": {},
+  "failover": {
+    "quotaCooldownSeconds": 300,
+    "failureCooldownSeconds": 30
+  },
+  "conversation": {
+    "historyMessages": 20,
+    "memoryResults": 5,
+    "ocrAttachments": 2
+  }
+}

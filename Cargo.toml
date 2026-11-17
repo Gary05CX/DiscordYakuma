@@ -1,0 +1,38 @@
+[package]
+name = "discord-yakuma"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Yakuma / やくま — Rust xAI Discord bot"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+duckdb = { version = "=1.4.3", features = ["bundled"] }
+futures-util = "0.3"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+postgres = "0.19"
+tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-util = "0.7"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
