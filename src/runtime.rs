@@ -23,12 +23,94 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 pub fn report(kind: &str) {
     eprintln!("{}", json!({"kind":kind}));
+}
+const DISCORD_DM: u64 = 1;
+const CONTROL_LIMIT: usize = 16;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmImportAction {
+    NotDirectMessage,
+    Drop,
+    Import,
+    Lookup,
+}
+pub fn gateway_channel_type(data: &Value, cached: Option<u64>) -> Option<u64> {
+    data.get("channel_type")
+        .and_then(Value::as_u64)
+        .or_else(|| data["channel"]["type"].as_u64())
+        .or(cached)
+}
+pub fn allowlisted_dm_import(
+    has_guild: bool,
+    is_bot: bool,
+    author: &str,
+    allowed: &HashSet<String>,
+    channel_type: Option<u64>,
+) -> DmImportAction {
+    if has_guild {
+        return DmImportAction::NotDirectMessage;
+    }
+    if is_bot || !allowed.contains(author) {
+        return DmImportAction::Drop;
+    }
+    match channel_type {
+        Some(DISCORD_DM) => DmImportAction::Import,
+        Some(_) => DmImportAction::Drop,
+        None => DmImportAction::Lookup,
+    }
+}
+pub fn overflow_should_reply_busy(
+    bot: bool,
+    mentioned: bool,
+    possible_reply: bool,
+    installed: bool,
+) -> bool {
+    !bot && (mentioned || possible_reply || installed)
+}
+#[derive(Default)]
+pub struct IoProbe {
+    pub sends: std::sync::Mutex<Vec<(String, String, String)>>,
+    pub defers: std::sync::Mutex<Vec<(String, String, bool)>>,
+    pub edits: std::sync::Mutex<Vec<(String, String, String)>>,
+    pub channels: std::sync::Mutex<HashMap<String, Value>>,
+}
+struct ControlPool {
+    tx: mpsc::UnboundedSender<futures_util::future::BoxFuture<'static, Result<()>>>,
+}
+impl ControlPool {
+    fn new() -> Self {
+        let (tx, mut rx) =
+            mpsc::unbounded_channel::<futures_util::future::BoxFuture<'static, Result<()>>>();
+        let permits = Arc::new(Semaphore::new(CONTROL_LIMIT));
+        tokio::spawn(async move {
+            while let Some(future) = rx.recv().await {
+                let Ok(permit) = permits.clone().acquire_owned().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if future.await.is_err() {
+                        report("discord_control_failed");
+                    }
+                });
+            }
+        });
+        Self { tx }
+    }
+    fn spawn(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
+        if let Err(error) = self.tx.send(future) {
+            tokio::spawn(async move {
+                if error.0.await.is_err() {
+                    report("discord_control_failed");
+                }
+            });
+        }
+    }
 }
 pub struct Dispatcher {
     services: Services,
@@ -36,8 +118,10 @@ pub struct Dispatcher {
     scheduler: Scheduler,
     installed: Arc<RwLock<HashSet<String>>>,
     channels: HashMap<String, Scope>,
-    control: Arc<Semaphore>,
+    channel_types: HashMap<String, u64>,
+    control_pool: ControlPool,
     stop: CancellationToken,
+    probe: Option<Arc<IoProbe>>,
 }
 impl Dispatcher {
     async fn new(config: Arc<Config>, stop: CancellationToken) -> Result<Self> {
@@ -116,8 +200,10 @@ impl Dispatcher {
             scheduler,
             installed: Arc::new(RwLock::new(installed)),
             channels: HashMap::new(),
-            control: Arc::new(Semaphore::new(16)),
+            channel_types: HashMap::new(),
+            control_pool: ControlPool::new(),
             stop,
+            probe: None,
         };
         for turn in store.pending().await? {
             while app.scheduler.available() == 0 {
@@ -167,13 +253,151 @@ impl Dispatcher {
         }
     }
     fn control(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
-        if let Ok(permit) = self.control.clone().try_acquire_owned() {
-            tokio::spawn(async move {
-                let _permit = permit;
-                if future.await.is_err() {
-                    report("discord_control_failed");
+        self.control_pool.spawn(future);
+    }
+    pub fn enqueue_control(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
+        self.control_pool.spawn(future);
+    }
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+    fn spawn_notice(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
+        tokio::spawn(async move {
+            if future.await.is_err() {
+                report("discord_control_failed");
+            }
+        });
+    }
+    pub fn for_tests(
+        services: Services,
+        rest: Arc<DiscordRest>,
+        installed: HashSet<String>,
+        probe: Arc<IoProbe>,
+    ) -> Self {
+        Self {
+            services,
+            rest,
+            scheduler: Scheduler::new(),
+            installed: Arc::new(RwLock::new(installed)),
+            channels: HashMap::new(),
+            channel_types: HashMap::new(),
+            control_pool: ControlPool::new(),
+            stop: CancellationToken::new(),
+            probe: Some(probe),
+        }
+    }
+    fn import_allowlisted_dm(
+        &self,
+        id: String,
+        channel: String,
+        author: &str,
+        user: Value,
+        text: String,
+    ) {
+        Self::queue_allowlisted_dm(
+            &self.scheduler,
+            self.rest.clone(),
+            self.services.commands.clone(),
+            self.stop.clone(),
+            self.probe.clone(),
+            id,
+            channel,
+            author.to_owned(),
+            user,
+            text,
+        );
+    }
+    fn queue_allowlisted_dm(
+        scheduler: &Scheduler,
+        rest: Arc<DiscordRest>,
+        commands: Commands,
+        stop: CancellationToken,
+        probe: Option<Arc<IoProbe>>,
+        id: String,
+        channel: String,
+        author: String,
+        user: Value,
+        text: String,
+    ) {
+        let stop_watch = stop.clone();
+        match scheduler.submit(
+            format!("dm-import:{author}"),
+            Duration::from_secs(625),
+            Box::pin(async move {
+                let invocation = CommandInvocation {
+                    id: format!("dm:{id}"),
+                    guild_id: None,
+                    channel_id: Some(channel.clone()),
+                    actor_id: user["id"].as_str().unwrap_or("").into(),
+                    nickname: user["global_name"]
+                        .as_str()
+                        .or_else(|| user["username"].as_str())
+                        .unwrap_or("使用者")
+                        .into(),
+                    command_name: "remember".into(),
+                    occurred_at: now(),
+                    input_text: Some(text),
+                };
+                let r = CommandRequest {
+                    invocation,
+                    scope: None,
+                    channel_kind: ChannelKind::Dm,
+                    manage_channels: false,
+                    bot_view: false,
+                    bot_send: false,
+                    bot_history: false,
+                };
+                let result = commands.execute(&r).await;
+                let result = match result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if e.is::<JournalError>() {
+                            stop.cancel();
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Some(reply) = result.reply {
+                    let sent = if let Some(probe) = probe {
+                        probe
+                            .sends
+                            .lock()
+                            .expect("io probe")
+                            .push((channel, id, reply.clone()));
+                        Ok(())
+                    } else {
+                        rest.send(&channel, &id, &reply).await.map(|_| ())
+                    };
+                    commands
+                        .reply_status(
+                            r.invocation.id,
+                            if sent.is_ok() {
+                                "sent"
+                            } else if sent.as_ref().is_err_and(|e| e.is::<DeliveryRejected>()) {
+                                "failed"
+                            } else {
+                                "unknown"
+                            },
+                        )
+                        .await?;
                 }
-            });
+                Ok(())
+            }),
+        ) {
+            Ok(ticket) => {
+                tokio::spawn(async move {
+                    if matches!(
+                        ticket.done.await,
+                        Ok(Completion::Failed | Completion::TimedOut)
+                    ) {
+                        report("task_failed");
+                    }
+                    if stop_watch.is_cancelled() {
+                        ticket.cancel.cancel();
+                    }
+                });
+            }
+            Err(_) => {}
         }
     }
     pub fn dispatch(&mut self, name: &str, mut data: Value) {
@@ -211,6 +435,9 @@ impl Dispatcher {
         }
     }
     fn channel(&mut self, data: Value, changed: bool) {
+        if let (Some(id), Some(ty)) = (data["id"].as_str(), data["type"].as_u64()) {
+            self.channel_types.insert(id.to_owned(), ty);
+        }
         let Some(scope) = observation(&data) else {
             return;
         };
@@ -254,80 +481,67 @@ impl Dispatcher {
         let id = id.to_owned();
         let channel = channel.to_owned();
         let guild = data["guild_id"].as_str().map(str::to_owned);
-        if guild.is_none() {
-            if bot
-                || !self
-                    .services
-                    .commands
-                    .config
-                    .allowed_memory_users
-                    .contains(author)
-            {
+        let cached_type = self.channel_types.get(&channel).copied();
+        match allowlisted_dm_import(
+            guild.is_some(),
+            bot,
+            author,
+            &self.services.commands.config.allowed_memory_users,
+            gateway_channel_type(&data, cached_type),
+        ) {
+            DmImportAction::NotDirectMessage => {}
+            DmImportAction::Drop => return,
+            DmImportAction::Import => {
+                let Some(user) = data.get("author") else {
+                    return;
+                };
+                self.import_allowlisted_dm(
+                    id.clone(),
+                    channel.clone(),
+                    author,
+                    user.clone(),
+                    data["content"].as_str().unwrap_or("").to_owned(),
+                );
                 return;
             }
-            let rest = self.rest.clone();
-            let commands = self.services.commands.clone();
-            let stop = self.stop.clone();
-            let Some(user) = data.get("author") else {
-                return;
-            };
-            let user = user.clone();
-            let text = data["content"].as_str().unwrap_or("").to_owned();
-            self.submit(
-                format!("dm-import:{author}"),
-                Box::pin(async move {
-                    let invocation = CommandInvocation {
-                        id: format!("dm:{id}"),
-                        guild_id: None,
-                        channel_id: Some(channel.clone()),
-                        actor_id: user["id"].as_str().unwrap_or("").into(),
-                        nickname: user["global_name"]
-                            .as_str()
-                            .or_else(|| user["username"].as_str())
-                            .unwrap_or("使用者")
-                            .into(),
-                        command_name: "remember".into(),
-                        occurred_at: now(),
-                        input_text: Some(text),
+            DmImportAction::Lookup => {
+                let Some(user) = data.get("author") else {
+                    return;
+                };
+                let rest = self.rest.clone();
+                let probe = self.probe.clone();
+                let scheduler = self.scheduler.clone();
+                let commands = self.services.commands.clone();
+                let stop = self.stop.clone();
+                let author = author.to_owned();
+                let user = user.clone();
+                let text = data["content"].as_str().unwrap_or("").to_owned();
+                let id = id.clone();
+                let channel = channel.clone();
+                self.control(Box::pin(async move {
+                    let ty = if let Some(probe) = &probe {
+                        probe
+                            .channels
+                            .lock()
+                            .expect("io probe")
+                            .get(&channel)
+                            .and_then(|v| v["type"].as_u64())
+                    } else {
+                        rest.channel(&channel)
+                            .await
+                            .ok()
+                            .and_then(|v| v["type"].as_u64())
                     };
-                    let r = CommandRequest {
-                        invocation,
-                        scope: None,
-                        channel_kind: ChannelKind::Dm,
-                        manage_channels: false,
-                        bot_view: false,
-                        bot_send: false,
-                        bot_history: false,
-                    };
-                    let result = commands.execute(&r).await;
-                    let result = match result {
-                        Ok(v) => v,
-                        Err(e) => {
-                            if e.is::<JournalError>() {
-                                stop.cancel();
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if let Some(reply) = result.reply {
-                        let sent = rest.send(&channel, &id, &reply).await;
-                        commands
-                            .reply_status(
-                                r.invocation.id,
-                                if sent.is_ok() {
-                                    "sent"
-                                } else if sent.as_ref().is_err_and(|e| e.is::<DeliveryRejected>()) {
-                                    "failed"
-                                } else {
-                                    "unknown"
-                                },
-                            )
-                            .await?;
+                    if ty == Some(DISCORD_DM) {
+                        Dispatcher::queue_allowlisted_dm(
+                            &scheduler, rest, commands, stop, probe, id, channel, author, user,
+                            text,
+                        );
                     }
                     Ok(())
-                }),
-            );
-            return;
+                }));
+                return;
+            }
         }
         if bot && !self.services.commands.config.peers.ids.contains(author) {
             return;
@@ -424,9 +638,18 @@ impl Dispatcher {
                 Ok(())
             }),
         );
-        if !accepted && !bot && (mentioned || possible_reply) {
+        if !accepted && overflow_should_reply_busy(bot, mentioned, possible_reply, installed) {
             let rest = self.rest.clone();
-            self.control(Box::pin(async move {
+            let probe = self.probe.clone();
+            self.spawn_notice(Box::pin(async move {
+                if let Some(probe) = probe {
+                    probe.sends.lock().expect("io probe").push((
+                        fallback_channel,
+                        reference,
+                        BUSY.to_owned(),
+                    ));
+                    return Ok(());
+                }
                 rest.send(&fallback_channel, &reference, BUSY).await?;
                 Ok(())
             }));
@@ -511,16 +734,23 @@ impl Dispatcher {
         let commands = self.services.commands.clone();
         let installed = self.installed.clone();
         let stop = self.stop.clone();
-        // ACK is independently bounded and starts immediately, while execution reserves its FIFO lane now.
-        let Ok(permit) = self.control.clone().try_acquire_owned() else {
-            return;
-        };
+        // ACK starts immediately and does not share the 16-permit control pool, so a
+        // saturated pool cannot swallow the Discord three-second acknowledgement window.
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let ack_rest = rest.clone();
         let ack_id = id.clone();
         let ack_token = token.clone();
+        let probe = self.probe.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            if let Some(probe) = probe {
+                probe
+                    .defers
+                    .lock()
+                    .expect("io probe")
+                    .push((ack_id, ack_token, private));
+                let _ = ack_tx.send(Ok(()));
+                return;
+            }
             let _ = ack_tx.send(
                 ack_rest
                     .interaction_defer(&ack_id, &ack_token, private)
@@ -576,8 +806,17 @@ impl Dispatcher {
             }),
         );
         if !accepted {
-            self.control(Box::pin(async move {
+            let probe = self.probe.clone();
+            self.spawn_notice(Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                if let Some(probe) = probe {
+                    probe.edits.lock().expect("io probe").push((
+                        busy_app,
+                        busy_token,
+                        BUSY.to_owned(),
+                    ));
+                    return Ok(());
+                }
                 busy_rest
                     .interaction_edit(&busy_app, &busy_token, BUSY)
                     .await
