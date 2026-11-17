@@ -1,0 +1,10 @@
+/target/
+/.env
+/.env.*
+!/.env.example
+/config.json
+/config.local.json
+/.yakuma/
+/.state/
+*.duckdb
+*.duckdb.wal
