@@ -1,12 +1,12 @@
 //! A single ordered Gateway reader enqueues work before any asynchronous reference lookup.
 //! It implements heartbeat ACK, reconnect/resume, invalid-session handling and bounded control tasks.
 use crate::{
-    app::{Services, Worker},
+    app::{CHAT_JOB_TIMEOUT, Services, Worker},
     commands::{ChannelKind, CommandRequest, Commands},
     config::Config,
     context::ConversationContext,
     conversation::Conversation,
-    discord::{DeliveryRejected, DiscordRest, Gateway, observation, snapshot},
+    discord::{DeliveryRejected, DiscordRest, Gateway, RateLimited, observation, snapshot},
     journal::{Journal, JournalError},
     model::{Embedder, Embeddings, XaiModel},
     scheduler::{ACTIVE_LIMIT, Completion, QUEUE_LIMIT, Scheduler},
@@ -23,7 +23,11 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::{
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinSet,
+    time::Instant,
+};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +36,30 @@ pub fn report(kind: &str) {
 }
 const DISCORD_DM: u64 = 1;
 const CONTROL_LIMIT: usize = 16;
+const JOB_TIMEOUT: Duration = Duration::from_secs(625);
+// Discord interaction tokens expire after 15 minutes. Leave enough time for
+// the entire job, plus a buffer for initial delivery and the clock difference.
+const COMMAND_QUEUE_TIMEOUT: Duration =
+    Duration::from_secs(15 * 60 - 15).saturating_sub(JOB_TIMEOUT);
+
+#[derive(Clone, Default)]
+struct RunStop {
+    token: CancellationToken,
+    failed: CancellationToken,
+}
+impl RunStop {
+    fn fail(&self) {
+        self.failed.cancel();
+        self.token.cancel();
+    }
+
+    fn finish(&self, result: Result<()>) -> Result<()> {
+        if self.failed.is_cancelled() {
+            return Err(JournalError.into());
+        }
+        result
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmImportAction {
     NotDirectMessage,
@@ -81,15 +109,17 @@ pub struct IoProbe {
 }
 struct ControlPool {
     tx: mpsc::UnboundedSender<futures_util::future::BoxFuture<'static, Result<()>>>,
+    permits: Arc<Semaphore>,
 }
 impl ControlPool {
     fn new() -> Self {
         let (tx, mut rx) =
             mpsc::unbounded_channel::<futures_util::future::BoxFuture<'static, Result<()>>>();
         let permits = Arc::new(Semaphore::new(CONTROL_LIMIT));
+        let worker_permits = permits.clone();
         tokio::spawn(async move {
             while let Some(future) = rx.recv().await {
-                let Ok(permit) = permits.clone().acquire_owned().await else {
+                let Ok(permit) = worker_permits.clone().acquire_owned().await else {
                     break;
                 };
                 tokio::spawn(async move {
@@ -100,7 +130,7 @@ impl ControlPool {
                 });
             }
         });
-        Self { tx }
+        Self { tx, permits }
     }
     fn spawn(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
         if let Err(error) = self.tx.send(future) {
@@ -120,11 +150,13 @@ pub struct Dispatcher {
     channels: HashMap<String, Scope>,
     channel_types: HashMap<String, u64>,
     control_pool: ControlPool,
-    stop: CancellationToken,
+    stop: RunStop,
+    intake_tasks: JoinSet<()>,
+    intake_tail: HashMap<String, oneshot::Receiver<()>>,
     probe: Option<Arc<IoProbe>>,
 }
 impl Dispatcher {
-    async fn new(config: Arc<Config>, stop: CancellationToken) -> Result<Self> {
+    async fn new(config: Arc<Config>, stop: RunStop) -> Result<Self> {
         let store = Store::open(config.database.clone()).await?;
         let journal = Journal::open(config.spool_dir.clone(), store.clone()).await?;
         store.recover().await?;
@@ -186,54 +218,161 @@ impl Dispatcher {
             embedder,
         };
         let scheduler = Scheduler::new();
-        let installed = store
+        let channels: HashMap<_, _> = store
             .records("channel")
             .await?
             .into_iter()
             .filter_map(|v| serde_json::from_value::<Scope>(v).ok())
-            .filter(|s| s.installed_at.is_some())
-            .map(|s| s.channel_id)
+            .map(|scope| (scope.channel_id.clone(), scope))
             .collect();
-        let app = Self {
+        let installed = channels
+            .values()
+            .filter(|s| s.installed_at.is_some())
+            .map(|s| s.channel_id.clone())
+            .collect();
+        Ok(Self {
             services: Services { worker, commands },
             rest,
             scheduler,
             installed: Arc::new(RwLock::new(installed)),
-            channels: HashMap::new(),
+            channels,
             channel_types: HashMap::new(),
             control_pool: ControlPool::new(),
             stop,
+            intake_tasks: JoinSet::new(),
+            intake_tail: HashMap::new(),
             probe: None,
-        };
+        })
+    }
+
+    async fn schedule_recovered(&self) -> Result<()> {
+        let store = &self.services.worker.store;
         for turn in store.pending().await? {
-            while app.scheduler.available() == 0 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            if !self
+                .recover_job(&turn.scope.key(), CHAT_JOB_TIMEOUT, || {
+                    let worker = self.services.worker.clone();
+                    let id = turn.id.clone();
+                    Box::pin(async move { worker.process(&id).await })
+                })
+                .await
+            {
+                return Ok(());
             }
-            let worker = app.services.worker.clone();
-            let id = turn.id.clone();
-            let stop = app.stop.clone();
-            app.submit(
-                turn.scope.key(),
-                Box::pin(async move {
-                    if let Err(e) = worker.process(&id).await {
-                        if e.is::<JournalError>() {
-                            stop.cancel();
-                        }
-                        return Err(e);
-                    }
-                    Ok(())
-                }),
-            );
         }
-        Ok(app)
+        for invocation in store.pending_dms().await? {
+            let key = format!("dm-import:{}", invocation.actor_id);
+            if !self
+                .recover_job(&key, JOB_TIMEOUT, || {
+                    let commands = self.services.commands.clone();
+                    let rest = self.rest.clone();
+                    let probe = self.probe.clone();
+                    let id = invocation.id.clone();
+                    Box::pin(async move { process_dm(commands, rest, probe, id).await })
+                })
+                .await
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover_job(
+        &self,
+        key: &str,
+        timeout: Duration,
+        task: impl Fn() -> futures_util::future::BoxFuture<'static, Result<()>>,
+    ) -> bool {
+        while !self.stop.token.is_cancelled() {
+            if self.submit(key.to_owned(), timeout, task()) {
+                return true;
+            }
+            tokio::select! {
+                _ = self.stop.token.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        false
+    }
+
+    fn submit_intake<Work>(
+        &mut self,
+        key: String,
+        timeout: Duration,
+        persist: impl Future<Output = Result<Option<String>>> + Send + 'static,
+        process: impl FnOnce(String) -> Work + Send + 'static,
+    ) -> bool
+    where
+        Work: Future<Output = Result<()>> + Send,
+    {
+        let (persisted_tx, persisted_rx) = oneshot::channel();
+        if !self.submit(
+            key.clone(),
+            timeout,
+            Box::pin(async move {
+                if let Ok(Some(task)) = persisted_rx.await {
+                    process(task).await?;
+                }
+                Ok(())
+            }),
+        ) {
+            return false;
+        }
+        self.queue_intake(
+            key,
+            Box::pin(async move {
+                let ready = persist.await?;
+                let _ = persisted_tx.send(ready);
+                Ok(())
+            }),
+        );
+        true
+    }
+
+    fn queue_intake(
+        &mut self,
+        key: String,
+        task: futures_util::future::BoxFuture<'static, Result<()>>,
+    ) {
+        // Keep work ordered within a channel without waiting for generation in that channel.
+        while self.intake_tasks.try_join_next().is_some() {}
+        self.intake_tail
+            .retain(|_, tail| matches!(tail.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        let (done_tx, done_rx) = oneshot::channel();
+        let previous = self.intake_tail.insert(key, done_rx);
+        let stop = self.stop.clone();
+        let permits = self.control_pool.permits.clone();
+        self.intake_tasks.spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            if let Err(error) = task.await {
+                if error.is::<JournalError>() {
+                    stop.fail();
+                }
+                report("discord_intake_failed");
+            }
+            let _ = done_tx.send(());
+        });
     }
     fn submit(
         &self,
         key: String,
+        timeout: Duration,
         future: futures_util::future::BoxFuture<'static, Result<()>>,
     ) -> bool {
         let stop = self.stop.clone();
-        match self.scheduler.submit(key, Duration::from_secs(625), future) {
+        let task = Box::pin(async move {
+            let result = future.await;
+            if result.as_ref().is_err_and(|err| err.is::<JournalError>()) {
+                stop.fail();
+            }
+            result
+        });
+        match self.scheduler.submit(key, timeout, task) {
             Ok(ticket) => {
                 // One lightweight completion watcher per admitted job, bounded by the same 72 admissions.
                 tokio::spawn(async move {
@@ -243,17 +382,11 @@ impl Dispatcher {
                     ) {
                         report("task_failed");
                     }
-                    if stop.is_cancelled() {
-                        ticket.cancel.cancel();
-                    }
                 });
                 true
             }
             Err(_) => false,
         }
-    }
-    fn control(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
-        self.control_pool.spawn(future);
     }
     pub fn enqueue_control(&self, future: futures_util::future::BoxFuture<'static, Result<()>>) {
         self.control_pool.spawn(future);
@@ -282,123 +415,60 @@ impl Dispatcher {
             channels: HashMap::new(),
             channel_types: HashMap::new(),
             control_pool: ControlPool::new(),
-            stop: CancellationToken::new(),
+            stop: RunStop::default(),
+            intake_tasks: JoinSet::new(),
+            intake_tail: HashMap::new(),
             probe: Some(probe),
         }
     }
-    fn import_allowlisted_dm(
-        &self,
-        id: String,
-        channel: String,
-        author: &str,
-        user: Value,
-        text: String,
-    ) {
-        Self::queue_allowlisted_dm(
-            &self.scheduler,
-            self.rest.clone(),
-            self.services.commands.clone(),
-            self.stop.clone(),
-            self.probe.clone(),
-            id,
-            channel,
-            author.to_owned(),
-            user,
-            text,
-        );
-    }
-    fn queue_allowlisted_dm(
-        scheduler: &Scheduler,
-        rest: Arc<DiscordRest>,
-        commands: Commands,
-        stop: CancellationToken,
-        probe: Option<Arc<IoProbe>>,
-        id: String,
-        channel: String,
-        author: String,
-        user: Value,
-        text: String,
-    ) {
-        let stop_watch = stop.clone();
-        match scheduler.submit(
-            format!("dm-import:{author}"),
-            Duration::from_secs(625),
-            Box::pin(async move {
-                let invocation = CommandInvocation {
-                    id: format!("dm:{id}"),
-                    guild_id: None,
-                    channel_id: Some(channel.clone()),
-                    actor_id: user["id"].as_str().unwrap_or("").into(),
-                    nickname: user["global_name"]
-                        .as_str()
-                        .or_else(|| user["username"].as_str())
-                        .unwrap_or("使用者")
-                        .into(),
-                    command_name: "remember".into(),
-                    occurred_at: now(),
-                    input_text: Some(text),
-                };
-                let r = CommandRequest {
-                    invocation,
-                    scope: None,
-                    channel_kind: ChannelKind::Dm,
-                    manage_channels: false,
-                    bot_view: false,
-                    bot_send: false,
-                    bot_history: false,
-                };
-                let result = commands.execute(&r).await;
-                let result = match result {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if e.is::<JournalError>() {
-                            stop.cancel();
-                        }
-                        return Err(e);
-                    }
-                };
-                if let Some(reply) = result.reply {
-                    let sent = if let Some(probe) = probe {
+    fn queue_allowlisted_dm(&mut self, data: Value, id: String, channel: String, lookup: bool) {
+        let user = &data["author"];
+        let invocation = CommandInvocation {
+            id: format!("dm:{id}"),
+            guild_id: None,
+            channel_id: Some(channel.clone()),
+            actor_id: user["id"].as_str().unwrap_or("").into(),
+            nickname: user["global_name"]
+                .as_str()
+                .or_else(|| user["username"].as_str())
+                .unwrap_or("使用者")
+                .into(),
+            command_name: "remember".into(),
+            occurred_at: now(),
+            input_text: data["content"].as_str().map(str::to_owned),
+        };
+        let commands = self.services.commands.clone();
+        let journal = commands.journal.clone();
+        let rest = self.rest.clone();
+        let lookup_rest = rest.clone();
+        let probe = self.probe.clone();
+        let lookup_probe = probe.clone();
+        let key = format!("dm-import:{}", invocation.actor_id);
+        self.submit_intake(
+            key,
+            JOB_TIMEOUT,
+            async move {
+                if lookup {
+                    let ty = if let Some(probe) = lookup_probe {
                         probe
-                            .sends
+                            .channels
                             .lock()
                             .expect("io probe")
-                            .push((channel, id, reply.clone()));
-                        Ok(())
+                            .get(&channel)
+                            .and_then(|v| v["type"].as_u64())
                     } else {
-                        rest.send(&channel, &id, &reply).await.map(|_| ())
+                        lookup_rest.channel(&channel).await?["type"].as_u64()
                     };
-                    commands
-                        .reply_status(
-                            r.invocation.id,
-                            if sent.is_ok() {
-                                "sent"
-                            } else if sent.as_ref().is_err_and(|e| e.is::<DeliveryRejected>()) {
-                                "failed"
-                            } else {
-                                "unknown"
-                            },
-                        )
-                        .await?;
+                    if ty != Some(DISCORD_DM) {
+                        return Ok(None);
+                    }
                 }
-                Ok(())
-            }),
-        ) {
-            Ok(ticket) => {
-                tokio::spawn(async move {
-                    if matches!(
-                        ticket.done.await,
-                        Ok(Completion::Failed | Completion::TimedOut)
-                    ) {
-                        report("task_failed");
-                    }
-                    if stop_watch.is_cancelled() {
-                        ticket.cancel.cancel();
-                    }
-                });
-            }
-            Err(_) => {}
-        }
+                let id = invocation.id.clone();
+                journal.append(Entry::DmQueued { invocation }).await?;
+                Ok(Some(id))
+            },
+            move |id| process_dm(commands, rest, probe, id),
+        );
     }
     pub fn dispatch(&mut self, name: &str, mut data: Value) {
         match name {
@@ -406,11 +476,10 @@ impl Dispatcher {
                 let guild = data["id"].clone();
                 for mut c in data["channels"].as_array().cloned().unwrap_or_default() {
                     c["guild_id"] = guild.clone();
-                    self.channel(c, false);
+                    self.channel(c);
                 }
             }
-            "CHANNEL_CREATE" => self.channel(data, false),
-            "CHANNEL_UPDATE" => self.channel(data, true),
+            "CHANNEL_CREATE" | "CHANNEL_UPDATE" => self.channel(data),
             "CHANNEL_DELETE" => {
                 if let Some(id) = data["id"].as_str() {
                     self.channels.remove(id);
@@ -434,7 +503,7 @@ impl Dispatcher {
             _ => {}
         }
     }
-    fn channel(&mut self, data: Value, changed: bool) {
+    fn channel(&mut self, data: Value) {
         if let (Some(id), Some(ty)) = (data["id"].as_str(), data["type"].as_u64()) {
             self.channel_types.insert(id.to_owned(), ty);
         }
@@ -450,20 +519,16 @@ impl Dispatcher {
         }
         self.channels
             .insert(scope.channel_id.clone(), scope.clone());
-        if changed && age_changed {
-            // Age observations must invalidate active turns immediately, not wait behind their lane.
+        if age_changed {
+            // Invalidate active turns before persisting further messages in this channel.
             let journal = self.services.worker.journal.clone();
-            let stop = self.stop.clone();
-            self.control(Box::pin(async move {
-                if let Err(e) = journal.append(Entry::Channel { scope }).await {
-                    stop.cancel();
-                    return Err(e);
-                }
-                Ok(())
-            }));
+            self.queue_intake(
+                scope.key(),
+                Box::pin(async move { journal.commit(Entry::Channel { scope }).await }),
+            );
         }
     }
-    fn message(&self, data: Value, peer_final: bool) {
+    fn message(&mut self, data: Value, peer_final: bool) {
         let author = data["author"]["id"].as_str().unwrap_or("");
         if author == self.rest.bot_id()
             || !data["webhook_id"].is_null()
@@ -491,55 +556,8 @@ impl Dispatcher {
         ) {
             DmImportAction::NotDirectMessage => {}
             DmImportAction::Drop => return,
-            DmImportAction::Import => {
-                let Some(user) = data.get("author") else {
-                    return;
-                };
-                self.import_allowlisted_dm(
-                    id.clone(),
-                    channel.clone(),
-                    author,
-                    user.clone(),
-                    data["content"].as_str().unwrap_or("").to_owned(),
-                );
-                return;
-            }
-            DmImportAction::Lookup => {
-                let Some(user) = data.get("author") else {
-                    return;
-                };
-                let rest = self.rest.clone();
-                let probe = self.probe.clone();
-                let scheduler = self.scheduler.clone();
-                let commands = self.services.commands.clone();
-                let stop = self.stop.clone();
-                let author = author.to_owned();
-                let user = user.clone();
-                let text = data["content"].as_str().unwrap_or("").to_owned();
-                let id = id.clone();
-                let channel = channel.clone();
-                self.control(Box::pin(async move {
-                    let ty = if let Some(probe) = &probe {
-                        probe
-                            .channels
-                            .lock()
-                            .expect("io probe")
-                            .get(&channel)
-                            .and_then(|v| v["type"].as_u64())
-                    } else {
-                        rest.channel(&channel)
-                            .await
-                            .ok()
-                            .and_then(|v| v["type"].as_u64())
-                    };
-                    if ty == Some(DISCORD_DM) {
-                        Dispatcher::queue_allowlisted_dm(
-                            &scheduler, rest, commands, stop, probe, id, channel, author, user,
-                            text,
-                        );
-                    }
-                    Ok(())
-                }));
+            action @ (DmImportAction::Import | DmImportAction::Lookup) => {
+                self.queue_allowlisted_dm(data, id, channel, action == DmImportAction::Lookup);
                 return;
             }
         }
@@ -571,18 +589,20 @@ impl Dispatcher {
         let scope = self.channels.get(&channel).cloned();
         let rest = self.rest.clone();
         let services = self.services.clone();
-        let stop = self.stop.clone();
         let fallback_channel = channel.clone();
         let reference = id.clone();
-        let accepted = self.submit(
-            format!("channel:{}:{channel}", guild.as_deref().unwrap_or("")),
-            Box::pin(async move {
+        let key = format!("channel:{}:{channel}", guild.as_deref().unwrap_or(""));
+        let worker = services.worker.clone();
+        let accepted = self.submit_intake(
+            key,
+            CHAT_JOB_TIMEOUT,
+            async move {
                 let scope = if let Some(s) = scope {
                     s
                 } else {
                     let c = rest.channel(&channel).await?;
                     let Some(s) = observation(&c) else {
-                        return Ok(());
+                        return Ok(None);
                     };
                     s
                 };
@@ -626,17 +646,11 @@ impl Dispatcher {
                     installed.then_some(Trigger::Installed)
                 };
                 let message = snapshot(&data, rest.bot_id())?;
-                if let Err(e) = services
-                    .intake(scope, message, trigger, installed, peer_final, failed)
+                services
+                    .record_incoming(scope, message, trigger, installed, peer_final, failed)
                     .await
-                {
-                    if e.is::<JournalError>() {
-                        stop.cancel();
-                    }
-                    return Err(e);
-                }
-                Ok(())
-            }),
+            },
+            move |id| async move { worker.process(&id).await },
         );
         if !accepted && overflow_should_reply_busy(bot, mentioned, possible_reply, installed) {
             let rest = self.rest.clone();
@@ -733,33 +747,15 @@ impl Dispatcher {
         let rest = self.rest.clone();
         let commands = self.services.commands.clone();
         let installed = self.installed.clone();
-        let stop = self.stop.clone();
-        // ACK starts immediately and does not share the 16-permit control pool, so a
-        // saturated pool cannot swallow the Discord three-second acknowledgement window.
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let ack_rest = rest.clone();
-        let ack_id = id.clone();
-        let ack_token = token.clone();
+        let notice_rest = rest.clone();
+        let notice_app = application.clone();
+        let notice_token = token.clone();
+        let notice_id = id.clone();
         let probe = self.probe.clone();
-        tokio::spawn(async move {
-            if let Some(probe) = probe {
-                probe
-                    .defers
-                    .lock()
-                    .expect("io probe")
-                    .push((ack_id, ack_token, private));
-                let _ = ack_tx.send(Ok(()));
-                return;
-            }
-            let _ = ack_tx.send(
-                ack_rest
-                    .interaction_defer(&ack_id, &ack_token, private)
-                    .await,
-            );
-        });
-        let busy_rest = rest.clone();
-        let busy_app = application.clone();
-        let busy_token = token.clone();
+        let deadline = Instant::now() + COMMAND_QUEUE_TIMEOUT;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (started_tx, started_rx) = oneshot::channel();
+
         let key = if let Some(g) = guild {
             format!("channel:{g}:{channel}")
         } else {
@@ -767,18 +763,13 @@ impl Dispatcher {
         };
         let accepted = self.submit(
             key,
+            JOB_TIMEOUT,
             Box::pin(async move {
                 ack_rx.await.context("interaction acknowledgement lost")??;
-                let result = commands.execute(&r).await;
-                let result = match result {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if e.is::<JournalError>() {
-                            stop.cancel();
-                        }
-                        return Err(e);
-                    }
-                };
+                if Instant::now() >= deadline || started_tx.send(()).is_err() {
+                    return Ok(());
+                }
+                let result = commands.execute(&r).await?;
                 if let Some(enabled) = result.enabled {
                     let mut set = installed.write().expect("installed lock");
                     if enabled {
@@ -788,13 +779,18 @@ impl Dispatcher {
                     }
                 }
                 if let Some(reply) = result.reply {
-                    let response = rest.interaction_edit(&application, &token, &reply).await;
+                    let response =
+                        edit_interaction(&rest, probe.as_deref(), &application, &token, &reply)
+                            .await;
                     commands
                         .reply_status(
                             id,
                             if response.is_ok() {
                                 "sent"
-                            } else if response.as_ref().is_err_and(|e| e.is::<DeliveryRejected>()) {
+                            } else if response
+                                .as_ref()
+                                .is_err_and(|e| e.is::<DeliveryRejected>() || e.is::<RateLimited>())
+                            {
                                 "failed"
                             } else {
                                 "unknown"
@@ -805,43 +801,130 @@ impl Dispatcher {
                 Ok(())
             }),
         );
-        if !accepted {
-            let probe = self.probe.clone();
-            self.spawn_notice(Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                if let Some(probe) = probe {
-                    probe.edits.lock().expect("io probe").push((
-                        busy_app,
-                        busy_token,
-                        BUSY.to_owned(),
-                    ));
-                    return Ok(());
-                }
-                busy_rest
-                    .interaction_edit(&busy_app, &busy_token, BUSY)
+        // ACK independently of the conversation and control pools. A queued
+        // command must claim its start before the notice task times out.
+        let probe = self.probe.clone();
+        self.spawn_notice(Box::pin(async move {
+            let ack = if let Some(probe) = &probe {
+                probe.defers.lock().expect("io probe").push((
+                    notice_id,
+                    notice_token.clone(),
+                    private,
+                ));
+                Ok(())
+            } else {
+                notice_rest
+                    .interaction_defer(&notice_id, &notice_token, private)
                     .await
-            }));
-        }
+            };
+            if let Err(error) = ack {
+                let _ = ack_tx.send(Err(error));
+                anyhow::bail!("discord acknowledgement failed");
+            }
+            let _ = ack_tx.send(Ok(()));
+            if !accepted
+                || !matches!(
+                    tokio::time::timeout_at(deadline, started_rx).await,
+                    Ok(Ok(()))
+                )
+            {
+                edit_interaction(
+                    &notice_rest,
+                    probe.as_deref(),
+                    &notice_app,
+                    &notice_token,
+                    BUSY,
+                )
+                .await?;
+            }
+            Ok(())
+        }));
     }
-    async fn shutdown(&self) {
+    async fn shutdown(&mut self) -> Result<()> {
         self.scheduler.shutdown();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-        while self.scheduler.available() < ACTIVE_LIMIT + QUEUE_LIMIT
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if self.services.worker.journal.flush().await.is_err() {
-            report("journal_shutdown_flush_failed");
-        }
+        tokio::time::timeout(Duration::from_secs(25), async {
+            // The workers are cancelled, but accepted receipts must finish persisting.
+            while self.intake_tasks.join_next().await.is_some() {}
+            while self.scheduler.available() < ACTIVE_LIMIT + QUEUE_LIMIT {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.services.worker.journal.flush().await
+        })
+        .await
+        .context("shutdown timed out")?
     }
+}
+
+async fn process_dm(
+    commands: Commands,
+    rest: Arc<DiscordRest>,
+    probe: Option<Arc<IoProbe>>,
+    id: String,
+) -> Result<()> {
+    let Some(invocation) = commands.store.pending_dm(id).await.context(JournalError)? else {
+        return Ok(());
+    };
+    let channel = invocation
+        .channel_id
+        .clone()
+        .context("missing DM channel")?;
+    let reference = invocation
+        .id
+        .strip_prefix("dm:")
+        .context("missing DM message id")?
+        .to_owned();
+    let request = CommandRequest {
+        invocation,
+        scope: None,
+        channel_kind: ChannelKind::Dm,
+        manage_channels: false,
+        bot_view: false,
+        bot_send: false,
+        bot_history: false,
+    };
+    if let Some(reply) = commands.execute(&request).await?.reply {
+        let sent = if let Some(probe) = probe {
+            probe
+                .sends
+                .lock()
+                .expect("io probe")
+                .push((channel, reference, reply));
+            Ok(())
+        } else {
+            rest.send(&channel, &reference, &reply).await.map(|_| ())
+        };
+        let status = match sent {
+            Ok(()) => "sent",
+            Err(e) if e.is::<DeliveryRejected>() || e.is::<RateLimited>() => "failed",
+            Err(_) => "unknown",
+        };
+        commands.reply_status(request.invocation.id, status).await?;
+    }
+    Ok(())
+}
+
+async fn edit_interaction(
+    rest: &DiscordRest,
+    probe: Option<&IoProbe>,
+    application: &str,
+    token: &str,
+    reply: &str,
+) -> Result<()> {
+    if let Some(probe) = probe {
+        probe.edits.lock().expect("io probe").push((
+            application.into(),
+            token.into(),
+            reply.into(),
+        ));
+        return Ok(());
+    }
+    rest.interaction_edit(application, token, reply).await
 }
 
 pub async fn run(config: Config) -> Result<()> {
     let config = Arc::new(config);
-    let stop = CancellationToken::new();
+    let stop = RunStop::default();
     let mut app = Dispatcher::new(config.clone(), stop.clone()).await?;
-    let loop_stop = stop.clone();
     let mut signals = Box::pin(async move {
         #[cfg(unix)]
         {
@@ -853,14 +936,36 @@ pub async fn run(config: Config) -> Result<()> {
         {
             tokio::signal::ctrl_c().await?;
         }
-        loop_stop.cancel();
         Ok::<(), anyhow::Error>(())
     });
-    let result = tokio::select! {r=gateway_loop(&config,&mut app)=>r,r=&mut signals=>r};
-    stop.cancel();
-    app.shutdown().await;
-    result
+    let result = tokio::select! {
+        r = async {
+            app.schedule_recovered().await?;
+            gateway_loop(&config, &mut app).await
+        } => r,
+        r = &mut signals => r,
+    };
+    stop.token.cancel();
+    let shutdown = app.shutdown().await;
+    if shutdown.is_err() {
+        report("journal_shutdown_flush_failed");
+    }
+    stop.finish(result.and(shutdown))
 }
+fn resume_after_close(code: u16) -> Result<bool> {
+    ensure!(
+        ![4004, 4010, 4011, 4013, 4014].contains(&code),
+        "Discord authentication/intents/sharding rejected"
+    );
+    Ok(![4007, 4009].contains(&code))
+}
+
+fn hello_interval(message: WsMessage) -> Option<u64> {
+    let json: Value = serde_json::from_str(message.to_text().ok()?).ok()?;
+    let interval = json["d"]["heartbeat_interval"].as_u64()?;
+    (json["op"] == 10 && (1000..=120000).contains(&interval)).then_some(interval)
+}
+
 async fn gateway_loop(config: &Config, app: &mut Dispatcher) -> Result<()> {
     let gateway = app.rest.request(Method::GET, "/gateway/bot", None).await?;
     let mut remaining = gateway["session_start_limit"]["remaining"]
@@ -886,14 +991,14 @@ async fn gateway_loop(config: &Config, app: &mut Dispatcher) -> Result<()> {
     let mut session = None::<String>;
     let mut sequence = None::<u64>;
     let mut backoff = 1;
-    while !app.stop.is_cancelled() {
+    while !app.stop.token.is_cancelled() {
         if session.is_none() {
             if tokio::time::Instant::now() >= reset {
                 remaining = total;
                 reset = tokio::time::Instant::now() + Duration::from_millis(reset_after);
             }
             if remaining == 0 {
-                tokio::select! {_=app.stop.cancelled()=>break,_=tokio::time::sleep_until(reset)=>{}};
+                tokio::select! {_=app.stop.token.cancelled()=>break,_=tokio::time::sleep_until(reset)=>{}};
                 continue;
             }
         }
@@ -915,22 +1020,38 @@ async fn gateway_loop(config: &Config, app: &mut Dispatcher) -> Result<()> {
             Ok(Ok(v)) => v,
             _ => {
                 report("gateway_connect_failed");
-                tokio::select! {_=app.stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
+                tokio::select! {_=app.stop.token.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
                 backoff = (backoff * 2).min(30);
                 continue;
             }
         };
-        let hello = tokio::time::timeout(Duration::from_secs(10), socket.next()).await?;
-        let hello = hello.context("gateway hello missing")??;
-        let hello: Value = serde_json::from_str(hello.to_text()?)?;
-        ensure!(hello["op"] == 10, "gateway hello expected");
-        let interval = hello["d"]["heartbeat_interval"]
-            .as_u64()
-            .context("heartbeat interval")?;
-        ensure!(
-            (1000..=120000).contains(&interval),
-            "invalid heartbeat interval"
-        );
+        let hello = tokio::select! {
+            _ = app.stop.token.cancelled() => break,
+            result = tokio::time::timeout(Duration::from_secs(10), socket.next()) => {
+                result.ok().flatten().and_then(|frame| frame.ok())
+            }
+        };
+        let interval = match hello {
+            Some(WsMessage::Close(Some(frame))) => {
+                if !resume_after_close(u16::from(frame.code))? {
+                    session = None;
+                    sequence = None;
+                    url = initial.clone();
+                }
+                None
+            }
+            Some(message) => hello_interval(message),
+            None => None,
+        };
+        let Some(interval) = interval else {
+            report("gateway_hello_failed");
+            tokio::select! {
+                _ = app.stop.token.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+            }
+            backoff = (backoff * 2).min(30);
+            continue;
+        };
         let jitter = uuid::Uuid::new_v4().as_u128() as u64 % interval;
         let mut heartbeat = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_millis(jitter),
@@ -952,13 +1073,22 @@ async fn gateway_loop(config: &Config, app: &mut Dispatcher) -> Result<()> {
         }
         loop {
             tokio::select! {
-                _=app.stop.cancelled()=>{let _=socket.close(None).await;return Ok(());},
+                _=app.stop.token.cancelled()=>{let _=socket.close(None).await;return Ok(());},
                 _=heartbeat.tick()=>{if !acknowledged{report("gateway_heartbeat_timeout");break;}acknowledged=false;if socket.send(WsMessage::Text(json!({"op":1,"d":sequence}).to_string())).await.is_err(){break;}},
                 item=socket.next()=>{
                     let Some(Ok(message))=item else{break};
                     match message {
                         WsMessage::Ping(v)=>{if socket.send(WsMessage::Pong(v)).await.is_err(){break;}continue;},
-                        WsMessage::Close(frame)=>{if let Some(f)=frame {let code=u16::from(f.code);ensure!(![4004,4010,4011,4013,4014].contains(&code),"Discord authentication/intents/sharding rejected");if [4007,4009].contains(&code){session=None;sequence=None;url=initial.clone();}}break;},
+                        WsMessage::Close(frame) => {
+                            if let Some(frame) = frame
+                                && !resume_after_close(u16::from(frame.code))?
+                            {
+                                session = None;
+                                sequence = None;
+                                url = initial.clone();
+                            }
+                            break;
+                        }
                         WsMessage::Text(text) => {
                             let event: Value = match serde_json::from_str(&text) {
                                 Ok(v) => v,
@@ -1017,7 +1147,7 @@ async fn gateway_loop(config: &Config, app: &mut Dispatcher) -> Result<()> {
                 }
             }
         }
-        tokio::select! {_=app.stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
+        tokio::select! {_=app.stop.token.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
         backoff = (backoff * 2).min(30);
     }
     Ok(())

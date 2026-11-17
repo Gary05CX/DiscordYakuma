@@ -25,7 +25,7 @@ pub struct CommandRequest {
     pub bot_send: bool,
     pub bot_history: bool,
 }
-pub const HELP: &str = "我是 Yakuma／やくま，會參考頻道前文陪你聊天的小惡魔。提及或回覆我就能聊天。\n具備管理頻道權限可用 `/install` 開啟自動回覆，或 `/uninstall` 關閉。\n白名單使用者可用 `/remember content:資料` 寫入參考資料，也可在 DM 直接貼上共用資料。\n`/usage` 私下查詢模型用量及費用估算。`/author` 查看作者網站。\n\nhttps://ai-discord-bot.gary05cx.com/";
+pub const HELP: &str = "我是厄魔（やくま／Yakuma），會參考頻道前文陪你聊天的小惡魔。提及或回覆我就能聊天。\n具備管理頻道權限可用 `/install` 開啟自動回覆，或 `/uninstall` 關閉。\n白名單使用者可用 `/remember content:資料` 寫入參考資料，也可在 DM 直接貼上共用資料。\n`/usage` 私下查詢模型用量及費用估算。`/author` 查看作者網站。\n\nhttps://ai-discord-bot.gary05cx.com/";
 pub fn split_memory(content: &str) -> Vec<String> {
     let chars: Vec<_> = content.trim().chars().collect();
     let mut chunks = vec![];
@@ -300,23 +300,9 @@ impl Commands {
         };
         let mut lines = vec![];
         for route in &self.config.routes {
-            let totals = match self
-                .store
-                .usage(route.model.clone(), route.id.clone())
-                .await
-            {
-                Ok(v) => v,
-                Err(_) => {
-                    return CommandResult::new(
-                        "failed",
-                        "usage_unavailable",
-                        "暫時無法查詢模型用量，請稍後再試。",
-                    );
-                }
-            };
-            if totals.matched == 0 {
-                continue;
-            }
+            let mut received = 0;
+            let mut measured = 0;
+            let (mut input, mut cached, mut output) = (0, 0, 0);
             let mut cost = 0.0;
             let mut priced = 0;
             let mut reasoning = 0;
@@ -342,6 +328,27 @@ impl Commands {
                 {
                     continue;
                 }
+                received += 1;
+                let usage = &e["data"]["usage"];
+                if let (Some(i), Some(o)) = (
+                    usage["input_tokens"]
+                        .as_u64()
+                        .or_else(|| usage["prompt_tokens"].as_u64()),
+                    usage["output_tokens"]
+                        .as_u64()
+                        .or_else(|| usage["completion_tokens"].as_u64()),
+                ) {
+                    let c = usage["input_tokens_details"]["cached_tokens"]
+                        .as_u64()
+                        .or_else(|| usage["prompt_tokens_details"]["cached_tokens"].as_u64())
+                        .unwrap_or(0);
+                    if c <= i {
+                        input += i;
+                        output += o;
+                        cached += c;
+                        measured += 1;
+                    }
+                }
                 if let Some(meter) =
                     Meter::from_response(&e["data"], e["endpoint"].as_str().unwrap_or(""))
                 {
@@ -360,7 +367,10 @@ impl Commands {
                     }
                 }
             }
-            let price = if priced == totals.matched {
+            if received == 0 {
+                continue;
+            }
+            let price = if priced == received {
                 format!(
                     "，累積費用估算：US${}（grok-4.7 公開 API 費率{}）",
                     money(cost),
@@ -373,20 +383,27 @@ impl Commands {
             } else {
                 "，無法估算費用（缺少可驗證的逐次用量或端點資料）".into()
             };
+            let tokens = if measured == 0 {
+                "用量未知".to_owned()
+            } else {
+                let prefix = if measured < received { "已知" } else { "" };
+                format!(
+                    "{prefix}輸入 {}（快取 {}）／輸出 {} tokens",
+                    number(input),
+                    number(cached),
+                    number(output)
+                )
+            };
+            let reasoning = if priced == received && reasoning_known {
+                format!("（其中推理 {}）", number(reasoning))
+            } else if measured > 0 {
+                "（推理用量未知）".to_owned()
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "{}：輸入 {}（快取 {}）／輸出 {} tokens{}{}；priority {} 次、US 區域 {} 次",
-                route.id,
-                number(totals.uncached + totals.cached),
-                number(totals.cached),
-                number(totals.output),
-                if reasoning_known {
-                    format!("（其中推理 {}）", number(reasoning))
-                } else {
-                    "（推理用量未知）".into()
-                },
-                price,
-                priority,
-                regional
+                "{}：{tokens}{reasoning}{price}；確認的 priority {} 次、US 區域 {} 次",
+                route.id, priority, regional
             ));
         }
         if lines.is_empty() {

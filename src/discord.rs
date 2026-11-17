@@ -33,6 +33,25 @@ impl std::fmt::Display for DeliveryRejected {
     }
 }
 impl std::error::Error for DeliveryRejected {}
+pub(crate) const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub struct RateLimited {
+    pub retry_after: Option<Duration>,
+}
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("discord_rate_limited")
+    }
+}
+impl std::error::Error for RateLimited {}
+
+impl RateLimited {
+    pub(crate) fn short_delay(&self) -> Option<Duration> {
+        self.retry_after
+            .filter(|delay| *delay <= MAX_RATE_LIMIT_WAIT)
+    }
+}
 #[derive(Clone)]
 pub struct DiscordRest {
     token: Arc<String>,
@@ -50,6 +69,25 @@ impl DiscordRest {
         })
     }
     pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
+        let result = self.request_once(method.clone(), path, body).await;
+        if method == Method::GET
+            && let Err(error) = &result
+            && let Some(delay) = error
+                .downcast_ref::<RateLimited>()
+                .and_then(RateLimited::short_delay)
+        {
+            tokio::time::sleep(delay).await;
+            return self.request_once(method, path, body).await;
+        }
+        result
+    }
+
+    async fn request_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value> {
         ensure!(
             path.starts_with('/') && !path.starts_with("//"),
             "invalid Discord route"
@@ -71,6 +109,24 @@ impl DiscordRest {
             .await
             .map_err(|_| anyhow::anyhow!("discord_transport_failure"))?;
         let status = res.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let header = res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
+            let retry_after = match header {
+                Some(delay) => Some(delay),
+                None => bounded_body(res, 8192)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|body| body["retry_after"].as_f64())
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
+            };
+            return Err(RateLimited { retry_after }.into());
+        }
         if status.is_client_error() {
             return Err(DeliveryRejected {
                 code: status.as_u16(),
@@ -135,12 +191,18 @@ impl DiscordRest {
         Ok(())
     }
     pub async fn interaction_edit(&self, application: &str, token: &str, text: &str) -> Result<()> {
-        self.request(
-            Method::PATCH,
-            &format!("/webhooks/{application}/{token}/messages/@original"),
-            Some(&json!({"content":text,"allowed_mentions":{"parse":[],"replied_user":false}})),
-        )
-        .await?;
+        let path = format!("/webhooks/{application}/{token}/messages/@original");
+        let body = json!({"content":text,"allowed_mentions":{"parse":[],"replied_user":false}});
+        let mut result = self.request(Method::PATCH, &path, Some(&body)).await;
+        if let Err(error) = &result
+            && let Some(delay) = error
+                .downcast_ref::<RateLimited>()
+                .and_then(RateLimited::short_delay)
+        {
+            tokio::time::sleep(delay).await;
+            result = self.request(Method::PATCH, &path, Some(&body)).await;
+        }
+        result?;
         Ok(())
     }
     pub async fn interaction_reply(

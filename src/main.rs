@@ -1,19 +1,37 @@
 use anyhow::{Result, ensure};
 use discord_yakuma::{
-    commands::registration, config::Config, discord::DiscordRest, journal::Journal, runtime,
+    commands::registration,
+    config::Config,
+    discord::DiscordRest,
+    journal::{Journal, JournalError},
+    runtime,
     store::Store,
 };
 use reqwest::Method;
 use serde_json::json;
 
+fn main() {
+    // DuckDB also creates a WAL beside the database. Set its file creation mask
+    // before Tokio starts any threads, including for paths in shared directories.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
+    run().unwrap_or_else(|error| {
+        // Never format arbitrary HTTP/SQL errors: they can contain secrets or private payloads.
+        runtime::report(if error.is::<JournalError>() {
+            "journal_failed"
+        } else {
+            "command_or_startup_failed"
+        });
+        std::process::exit(1);
+    });
+}
+
 // Offline commands never load an actual .env file. Supply environment variables explicitly.
 #[tokio::main]
-async fn main() {
-    if let Err(_error) = execute().await {
-        // Never format arbitrary HTTP/SQL errors: they can contain secrets or private payloads.
-        runtime::report("command_or_startup_failed");
-        std::process::exit(1);
-    }
+async fn run() -> Result<()> {
+    execute().await
 }
 async fn execute() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();

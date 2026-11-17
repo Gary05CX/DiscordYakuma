@@ -2,7 +2,7 @@ use crate::{
     commands::Commands,
     context::ConversationContext,
     conversation::{Conversation, ReplySignal},
-    discord::{DeliveryRejected, Gateway},
+    discord::{DeliveryRejected, Gateway, RateLimited},
     journal::{Journal, JournalError},
     model::{ModelError, ScopeGuard},
     store::Store,
@@ -11,10 +11,19 @@ use crate::{
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
+
+const GENERATION_TIMEOUT: Duration = Duration::from_secs(600);
+const DELIVERY_WINDOW: Duration = Duration::from_secs(60);
+// Allow the delivery window and Discord scope checks after a slow generation.
+pub(crate) const CHAT_JOB_TIMEOUT: Duration =
+    GENERATION_TIMEOUT.saturating_add(Duration::from_secs(120));
 #[derive(Debug)]
 pub struct ScopeChanged;
 impl std::fmt::Display for ScopeChanged {
@@ -92,7 +101,7 @@ impl ReplySignal for ThinkingSignal {
                 self.acknowledged.store(true, Ordering::SeqCst);
             }
             Err(e) => {
-                let rejected = e.is::<DeliveryRejected>();
+                let rejected = e.is::<DeliveryRejected>() || e.is::<RateLimited>();
                 self.worker
                     .journal
                     .commit(Entry::Thinking {
@@ -131,16 +140,20 @@ impl Worker {
         self.store.matches(t).await
     }
     pub async fn process(&self, id: &str) -> Result<()> {
-        let Some(t) = self.store.claim(id).await? else {
+        let Some(t) = self.store.claim(id).await.context(JournalError)? else {
             return Ok(());
         };
         if t.state == "processing" {
             // A turn deadline encloses context, tools, generation and audit; outer scheduler also bounds shutdown.
-            match tokio::time::timeout(std::time::Duration::from_secs(600), self.generate(&t)).await
-            {
+            match tokio::time::timeout(GENERATION_TIMEOUT, self.generate(&t)).await {
                 Ok(result) => result?,
                 Err(_) => {
-                    let latest = self.store.turn(id).await?.unwrap_or(t.clone());
+                    let latest = self
+                        .store
+                        .turn(id)
+                        .await
+                        .context(JournalError)?
+                        .unwrap_or(t.clone());
                     self.journal
                         .commit(Entry::Finish {
                             id: id.into(),
@@ -154,7 +167,7 @@ impl Worker {
             }
         }
         for _ in 0..2 {
-            let Some(latest) = self.store.turn(id).await? else {
+            let Some(latest) = self.store.turn(id).await.context(JournalError)? else {
                 break;
             };
             if !["ready", "sending"].contains(&latest.state.as_str()) {
@@ -298,7 +311,8 @@ impl Worker {
         } else {
             "delivery_failed"
         };
-        let expired = |v: Option<i64>| v.is_some_and(|at| now() - at >= 60000);
+        let elapsed = |at: i64| Duration::from_millis(now().saturating_sub(at).max(0) as u64);
+        let expired = |v: Option<i64>| v.is_some_and(|at| elapsed(at) >= DELIVERY_WINDOW);
         let nonce_expired =
             thinking.is_none() && (expired(t.thinking_started_at) || expired(t.send_started_at));
         let finish = |reason: &str| Entry::Delivery {
@@ -318,7 +332,11 @@ impl Worker {
             self.discard(&t, thinking.as_deref()).await?;
             return self.journal.commit(finish("missing_reply")).await;
         };
-        let current = self.store.start_sending(&t.id).await?;
+        let current = self
+            .store
+            .start_sending(&t.id)
+            .await
+            .context(JournalError)?;
         let stage = if thinking.is_some() {
             "discord_edit"
         } else {
@@ -379,6 +397,34 @@ impl Worker {
                     .await
             }
             Err(e) if e.is::<JournalError>() => Err(e),
+            Err(e) if e.is::<RateLimited>() => {
+                let delay = e
+                    .downcast_ref::<RateLimited>()
+                    .and_then(|limit| limit.retry_after);
+                audit.record(Audit::new(
+                    stage,
+                    "rate_limited",
+                    json!({"attempts":current.send_attempts,"retryAfterMs":delay.map(|d| d.as_millis())}),
+                )).await?;
+                let retry_since = if thinking.is_none() {
+                    t.thinking_started_at.or(current.send_started_at)
+                } else {
+                    current.send_started_at
+                };
+                if current.send_attempts < 2
+                    && let Some(delay) = delay
+                    && retry_since
+                        .is_some_and(|start| elapsed(start).saturating_add(delay) < DELIVERY_WINDOW)
+                {
+                    // The next delivery attempt reloads the turn and checks scope again.
+                    tokio::time::sleep(delay).await;
+                    return Ok(());
+                }
+                self.discard(&t, thinking.as_deref()).await?;
+                self.journal
+                    .commit(finish("discord_rate_limit_exhausted"))
+                    .await
+            }
             Err(e) if e.is::<DeliveryRejected>() => {
                 self.discard(&t, thinking.as_deref()).await?;
                 self.journal.commit(finish("discord_rejected")).await
@@ -406,8 +452,8 @@ pub struct Services {
     pub commands: Commands,
 }
 impl Services {
-    /// Intake is called inside the channel lane, but receipt-time installed/age state is captured by the gateway loop.
-    pub async fn intake(
+    /// Persist eligible receipts before the conversation reaches the head of its lane.
+    pub async fn record_incoming(
         &self,
         scope: Scope,
         message: Message,
@@ -415,11 +461,12 @@ impl Services {
         installed: bool,
         peer_final: bool,
         reference_failed: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if !installed && trigger.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let peer_pending = message.is_bot && message.text == THINKING;
+        let eligible = trigger.is_some() && !peer_pending;
         let t = Turn {
             id: message.id.clone(),
             scope,
@@ -433,25 +480,17 @@ impl Services {
             send_attempts: 0,
             peer_pending,
         };
+        let id = t.id.clone();
         self.worker
             .journal
             .append(Entry::Incoming {
-                turn: t.clone(),
-                eligible: trigger.is_some() && !peer_pending,
+                turn: t,
+                eligible,
                 installed,
                 peer_final,
                 reference_failed,
             })
             .await?;
-        let actual = self
-            .worker
-            .store
-            .turn(&t.id)
-            .await?
-            .context("turn persisted")?;
-        if ["queued", "ready", "sending"].contains(&actual.state.as_str()) {
-            self.worker.process(&t.id).await?;
-        }
-        Ok(())
+        Ok(eligible.then_some(id))
     }
 }

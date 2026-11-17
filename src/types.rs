@@ -193,6 +193,9 @@ pub enum Entry {
     CommandReceived {
         invocation: CommandInvocation,
     },
+    DmQueued {
+        invocation: CommandInvocation,
+    },
     CommandResult {
         id: String,
         result: CommandResult,

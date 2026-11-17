@@ -417,3 +417,218 @@ async fn plain_dm_scope_admission_can_be_tested_without_discord_or_generation() 
     assert!(store.records("manual").await.unwrap().is_empty());
     let _unused_services_type: Option<Services> = None;
 }
+
+#[tokio::test]
+async fn peer_edit_and_legacy_rows_cannot_cross_the_age_boundary() {
+    let (dir, store, journal) = store().await;
+    let mut t = turn("18500000000000000001", "333000000000000010");
+    t.scope.adult = true;
+    t.message.text = THINKING.into();
+    t.message.author_id = PEER.into();
+    t.message.is_bot = true;
+    t.peer_pending = true;
+    journal
+        .append(Entry::Incoming {
+            turn: t.clone(),
+            eligible: false,
+            installed: true,
+            peer_final: false,
+            reference_failed: false,
+        })
+        .await
+        .unwrap();
+
+    let mut safe = t.scope.clone();
+    safe.adult = false;
+    safe.observed_at = t.message.created_at + 100;
+    let safe = store.observe(safe).await.unwrap();
+    let next = Turn {
+        scope: safe.clone(),
+        ..turn("18500000000000000002", &safe.channel_id)
+    };
+    t.scope = safe.clone();
+    t.peer_pending = false;
+    t.message.text = "old-scope fixture".into();
+    journal
+        .append(Entry::Incoming {
+            turn: t.clone(),
+            eligible: true,
+            installed: true,
+            peer_final: true,
+            reference_failed: false,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(store.turn(&t.id).await.unwrap().unwrap().state, "skipped");
+    assert!(store.recent(&next, 20).await.unwrap().is_empty());
+    drop(journal);
+    drop(store);
+
+    // Simulate the old bug on disk without changing the original timestamp.
+    let path = dir.path().join("yakuma.duckdb");
+    let db = duckdb::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE yakuma_records SET epoch=? WHERE namespace='message' AND id=?",
+        duckdb::params![safe.epoch, t.id],
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(Database::Duckdb(path)).await.unwrap();
+    assert!(store.recent(&next, 20).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn usage_with_missing_response_data_reports_only_known_counts() {
+    let (_dir, store, journal) = store().await;
+    let commands = Commands {
+        config: Arc::new(config()),
+        store,
+        journal: journal.clone(),
+        embedder: None,
+    };
+    let channel = scope("333000000000000010");
+    let mut expected = request("1", "usage", Some(channel), USER, None);
+
+    for (n, data) in [
+        json!({"status":"completed","usage":null}),
+        json!({"usage":{"input_tokens":12,"output_tokens":3}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = Audit::new("answer", "received", data);
+        event.route_id = Some("xai".into());
+        event.requested_model = Some("grok-4.7".into());
+        event.endpoint = Some("https://api.x.ai/v1".into());
+        journal.sink("turn", false).record(event).await.unwrap();
+
+        expected.invocation.id = (n + 1).to_string();
+        let reply = commands.execute(&expected).await.unwrap().reply.unwrap();
+        assert!(reply.contains("無法估算費用"));
+        assert!(!reply.contains("累積費用估算"));
+        if n == 0 {
+            assert!(reply.contains("用量未知"));
+        } else {
+            assert!(reply.contains("已知輸入 12"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_answer_retries_the_existing_thinking_message() {
+    use discord_yakuma::{app::Worker, conversation::Conversation, discord::Gateway};
+
+    let (_dir, store, journal) = store().await;
+    let t = turn("18500000000000000001", "333000000000000010");
+    let discord = Arc::new(FakeDiscord {
+        limit_first_edit: true,
+        ..FakeDiscord::with_scope(t.scope.clone())
+    });
+    let context = discord_yakuma::context::ConversationContext {
+        store: store.clone(),
+        discord: discord.clone(),
+        embedder: None,
+        image_reader: None,
+        min_similarity: 0.7,
+        limits: config().limits,
+    };
+    let worker = Worker {
+        store: store.clone(),
+        journal: journal.clone(),
+        discord: discord.clone(),
+        context,
+        conversation: Arc::new(Conversation {
+            model: Arc::new(Scripted::new(vec![])),
+            search: None,
+            memory: None,
+        }),
+        peers: peers(),
+    };
+    journal
+        .append(Entry::Incoming {
+            turn: t.clone(),
+            eligible: true,
+            installed: false,
+            peer_final: false,
+            reference_failed: false,
+        })
+        .await
+        .unwrap();
+    store.claim(&t.id).await.unwrap();
+    let placeholder = discord
+        .send(&t.scope.channel_id, &t.id, THINKING)
+        .await
+        .unwrap();
+    journal
+        .commit(Entry::Thinking {
+            id: t.id.clone(),
+            outcome: "posted".into(),
+            message_id: Some(placeholder.id.clone()),
+        })
+        .await
+        .unwrap();
+    journal
+        .commit(Entry::Finish {
+            id: t.id.clone(),
+            outcome: "answered".into(),
+            reply: Some("完成".into()),
+            reason: None,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let before_retry = tokio::time::Instant::now();
+    worker.process(&t.id).await.unwrap();
+    assert!(before_retry.elapsed() >= std::time::Duration::from_secs(8));
+    assert_eq!(store.turn(&t.id).await.unwrap().unwrap().state, "sent");
+    assert_eq!(discord.edits.load(Ordering::SeqCst), 2);
+    assert_eq!(discord.sends.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        discord.messages.lock().unwrap()[&placeholder.id].text,
+        "完成"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn duckdb_migrate_accepts_bare_path_and_preserves_existing_parent_mode() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let dir = tempdir();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_discord-yakuma"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DISCORD_TOKEN", "fixture")
+        .env("XAI_API_KEY", "fixture")
+        .env("DUCKDB_PATH", "yakuma.duckdb")
+        .arg("migrate")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("yakuma.duckdb"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_discord-yakuma"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("DISCORD_TOKEN", "fixture")
+        .env("XAI_API_KEY", "fixture")
+        .env("DUCKDB_PATH", dir.path().join("nested.duckdb"))
+        .arg("migrate")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}

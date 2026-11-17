@@ -100,7 +100,8 @@ impl Journal {
             File::open(&*dir)?.sync_all()?;
             Ok(())
         })
-        .await?;
+        .await
+        .map_err(|_| JournalError)?;
         if result.is_err() {
             return Err(JournalError.into());
         }

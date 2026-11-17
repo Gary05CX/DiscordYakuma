@@ -38,12 +38,12 @@ struct AdmissionHold {
 }
 impl Drop for AdmissionHold {
     fn drop(&mut self) {
-        if let Ok(mut counts) = self.counts.lock() {
-            if let Some(n) = counts.get_mut(&self.key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    counts.remove(&self.key);
-                }
+        if let Ok(mut counts) = self.counts.lock()
+            && let Some(n) = counts.get_mut(&self.key)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&self.key);
             }
         }
     }

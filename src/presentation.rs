@@ -21,7 +21,7 @@ pub fn language_prompt(text: &str) -> &'static str {
     {
         "以目前使用者明確使用的語言回答。"
     } else {
-        "用臺灣繁體中文和自然的國語書面語回答，採用臺灣常用詞彙。"
+        "使用臺灣繁體中文與臺灣常用詞。閒聊用 Discord 裡自然的口語，解說和步驟用清楚的書面語。"
     }
 }
 pub fn runaway(text: &str) -> bool {
@@ -62,7 +62,7 @@ pub fn public_reply(text: &str) -> Option<String> {
 }
 fn clean_prose(s: &str) -> (String, bool) {
     let sources = re(
-        r"(?im)^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:來源|資料來源|參考資料|參考來源|sources?|references?|citations?)(?:\*\*)?\s*[:：]?",
+        r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(?:來源|資料來源|參考資料|參考來源|sources?|references?|citations?)(?:\*\*)?[ \t]*(?:[:：]|$)",
     );
     let source = sources.find(s);
     let body = &s[..source.map_or(s.len(), |m| m.start())];

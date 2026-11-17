@@ -1,6 +1,6 @@
 # DiscordYakuma
 
-Yakuma／やくま 是以 [DiscordBigFatFish](https://github.com/Gary05CX/DiscordBigFatFish) 為功能與命令對照的 Rust／xAI Discord bot。角色名是 Yakuma／やくま，沒有已指定的漢字寫法。
+厄魔（やくま／Yakuma）是以 [DiscordBigFatFish](https://github.com/Gary05CX/DiscordBigFatFish) 為功能與命令對照的 Rust／xAI Discord bot。
 
 這不是官方 Grok 吉祥物。性格是張揚、毒舌、愛玩梗、尺度較寬、偏小惡魔、說話比較衝；不會把每一句都變成罵人，也不承諾「無限制」內容或繞過模型安全規則。面向臺灣讀者的用語、繁體用字與細節 UX 沿用大肥魚原始碼，不會改成粵語客服口吻；只有使用者這一輪明確使用其他語言或香港粵語時，才依原作規則配合。
 

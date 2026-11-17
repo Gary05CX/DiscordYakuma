@@ -99,6 +99,14 @@ fn taiwan_baseline_matches_reference_language_detection_and_ux() {
 #[test]
 fn public_reply_strips_reasoning_citations_and_sources_but_preserves_code() {
     assert_eq!(
+        public_reply("Reference counting keeps track of ownership.").as_deref(),
+        Some("Reference counting keeps track of ownership.")
+    );
+    assert_eq!(
+        public_reply("來源很多，需要逐一比對。").as_deref(),
+        Some("來源很多，需要逐一比對。")
+    );
+    assert_eq!(
         public_reply("答案是四。[1]\n\n來源： https://example.com").as_deref(),
         Some("答案是四。")
     );

@@ -72,7 +72,23 @@ impl Conversation {
         on_reply: &dyn ReplySignal,
     ) -> Result<Outcome> {
         if t.automatic() {
-            let choice=self.ask("decide",&format!("{GENERAL}\n判斷這則新訊息是否適合由你插話。self.id 是你的 Discord ID，isBot 標示其他機器人。有明確提問、邀請或能提供具體協助時可回覆；旁人之間的對話和單純閒聊通常保持安靜。只叫另一位角色時通常略過；向大家提問時，你與其他角色可各自回應。其他 bot 已有充分回答時，除非有實質補充或修正，否則略過。對 bot 尤其節制，避免附和、重複答案、互相提問或延長話題。不要為了維持頻道活躍而發言。只輸出 JSON，action 為 reply 或 skip，reason 為一行簡短原因，最多60字。"),&context,Shape::Decision,audit,guard).await?;
+            let choice = self
+                .ask(
+                    "decide",
+                    concat!(
+                        "判斷這則新訊息是否適合由厄魔（やくま／Yakuma）插話。self.id 是厄魔的 Discord ID，isBot 標示其他機器人。",
+                        "有明確提問、邀請或能提供具體協助時可回覆；旁人之間的對話和單純閒聊通常保持安靜。",
+                        "只叫另一位角色時通常略過；向大家提問時，厄魔與其他角色可各自回應。",
+                        "其他 bot 已有充分回答時，除非有實質補充或修正，否則略過。",
+                        "對 bot 尤其節制，避免附和、重複答案、互相提問或延長話題。不要為了維持頻道活躍而發言。",
+                        "只輸出 JSON，action 為 reply 或 skip，reason 為一行簡短原因，最多60字。",
+                    ),
+                    &context,
+                    Shape::Decision,
+                    audit,
+                    guard,
+                )
+                .await?;
             let action = choice["action"].as_str().context("decision action")?;
             audit
                 .record(Audit::new(

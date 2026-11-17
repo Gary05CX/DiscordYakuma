@@ -79,7 +79,7 @@ impl Engine {
                     .map(|r| r.get(0))
                     .collect())
             }
-            Backend::Pg(None) => return Err(anyhow::anyhow!("PostgreSQL client is closed")),
+            Backend::Pg(None) => Err(anyhow::anyhow!("PostgreSQL client is closed")),
         }
     }
     fn get<T: DeserializeOwned>(&mut self, ns: &str, id: &str) -> Result<Option<T>> {
@@ -201,13 +201,19 @@ impl Engine {
                     .as_ref()
                     .is_none_or(|t| t.peer_pending && *peer_final && turn.message.is_bot)
                 {
-                    let scope = self.observe(&turn.scope, turn.message.created_at)?;
+                    let scope = self.observe(&turn.scope, turn.scope.observed_at)?;
                     let stale = scope.adult != turn.scope.adult
                         || scope
                             .history_after
-                            .is_some_and(|x| turn.message.created_at < x);
+                            .is_some_and(|x| turn.message.created_at < x)
+                        || existing
+                            .as_ref()
+                            .is_some_and(|prior| prior.scope.epoch != scope.epoch);
                     let mut t = turn.clone();
                     t.scope = scope.clone();
+                    if stale {
+                        t.scope.epoch = -1;
+                    }
                     t.state = if *eligible && !stale && !turn.peer_pending {
                         "queued"
                     } else {
@@ -218,17 +224,13 @@ impl Engine {
                         self.put(
                             "message",
                             &t.id,
-                            &scope.key(),
-                            scope.epoch,
+                            &t.scope.key(),
+                            t.scope.epoch,
                             t.message.created_at,
                             &t.message,
                         )?;
                     } else {
-                        let mut ms = scope.clone();
-                        if stale {
-                            ms.epoch = -1;
-                        }
-                        self.save_message(&ms, &t.message)?;
+                        self.save_message(&t.scope, &t.message)?;
                     }
                     self.save_turn(&t)?;
                     self.audit(&t.id,false,&Audit::new("trigger",&t.state,json!({"trigger":t.trigger,"stale":stale,"installedAtReceipt":installed,"referenceLookupFailed":reference_failed,"peerPending":t.peer_pending,"peerFinal":peer_final})))?;
@@ -298,15 +300,20 @@ impl Engine {
                     self.audit(id,false,&Audit::new("delivery",outcome,json!({"responseId":message.as_ref().map(|m|&m.id),"detail":{"reason":reason}})))?;
                 }
             }
-            Entry::CommandReceived { invocation } => {
-                if self.get::<Value>("command", &invocation.id)?.is_none() {
+            Entry::CommandReceived { invocation } | Entry::DmQueued { invocation } => {
+                let queued = matches!(entry, Entry::DmQueued { .. });
+                let previous = self.get::<Value>("command", &invocation.id)?;
+                if previous.is_none()
+                    || !queued && previous.is_some_and(|v| v["outcome"] == "queued")
+                {
+                    let outcome = if queued { "queued" } else { "received" };
                     self.put(
                         "command",
                         &invocation.id,
                         invocation.channel_id.as_deref().unwrap_or(""),
                         0,
                         invocation.occurred_at,
-                        &json!({"invocation":invocation,"outcome":"received"}),
+                        &json!({"invocation":invocation,"outcome":outcome}),
                     )?;
                 }
             }
@@ -376,14 +383,9 @@ pub struct Match {
     pub message: Option<Message>,
     pub similarity: f64,
 }
-#[derive(Clone, Default, Debug, Serialize)]
-pub struct Usage {
-    pub matched: u64,
-    pub uncached: u64,
-    pub cached: u64,
-    pub output: u64,
-}
-fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> impl std::future::Future<Output = Result<T>> {
+fn off_runtime<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> impl std::future::Future<Output = Result<T>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("yakuma-store".into())
@@ -391,7 +393,10 @@ fn off_runtime<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static
             let _ = tx.send(f());
         })
         .expect("store thread");
-    async move { rx.await.map_err(|_| anyhow::anyhow!("store thread failed"))? }
+    async move {
+        rx.await
+            .map_err(|_| anyhow::anyhow!("store thread failed"))?
+    }
 }
 
 impl Store {
@@ -399,9 +404,9 @@ impl Store {
         // postgres::Client owns a Tokio runtime. Calling it from this process
         // runtime, including spawn_blocking, panics. Use a plain thread.
         off_runtime(move || {
-            let backend=match config {
-                Database::Duckdb(path)=>{if let Some(p)=path.parent(){std::fs::create_dir_all(p)?;private_dir(p)?;}Backend::Duck(duckdb::Connection::open(path)?)},
-                Database::Postgres(url)=>Backend::Pg(Some(Box::new(postgres::Client::connect(&url,tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots()).map_err(|_|anyhow::anyhow!("Yakuma PostgreSQL connection failed"))?))),
+            let backend=match &config {
+                Database::Duckdb(path) => Backend::Duck(open_duckdb(path)?),
+                Database::Postgres(url)=>Backend::Pg(Some(Box::new(postgres::Client::connect(url,tokio_postgres_rustls::MakeRustlsConnect::with_webpki_roots()).map_err(|_|anyhow::anyhow!("Yakuma PostgreSQL connection failed"))?))),
             };
             let mut e=Engine{backend};
             if matches!(e.backend,Backend::Duck(_)){e.batch("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET threads=2")?;}
@@ -411,6 +416,11 @@ impl Store {
                 e.batch(include_str!("../migrations/001-state.sql"))?;
             }
             ensure!(e.query("SELECT identity FROM yakuma_meta WHERE version=1",&[])?.as_slice()==["DiscordYakuma"],"unknown Yakuma migration version/identity");
+            #[cfg(unix)]
+            if let Database::Duckdb(path) = config {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
             Ok(Self(Arc::new(Mutex::new(e))))
         }).await
     }
@@ -491,6 +501,25 @@ impl Store {
         })
         .await
     }
+    pub async fn pending_dms(&self) -> Result<Vec<CommandInvocation>> {
+        self.run(|e| {
+            e.list::<Value>("command", None)?
+                .into_iter()
+                .filter(|v| v["outcome"] == "queued")
+                .map(|mut v| serde_json::from_value(v["invocation"].take()).map_err(Into::into))
+                .collect()
+        })
+        .await
+    }
+    pub async fn pending_dm(&self, id: String) -> Result<Option<CommandInvocation>> {
+        self.run(move |e| {
+            e.get::<Value>("command", &id)?
+                .filter(|v| v["outcome"] == "queued")
+                .map(|mut v| serde_json::from_value(v["invocation"].take()).map_err(Into::into))
+                .transpose()
+        })
+        .await
+    }
     pub async fn recover(&self) -> Result<()> {
         self.run(|e| {
             e.tx(|e| {
@@ -556,7 +585,7 @@ impl Store {
         let t = t.clone();
         self.run(move|e|{
             // Filter in SQL before deserializing; no retained in-memory history cache.
-            let data=e.query("SELECT document FROM yakuma_records WHERE namespace='message' AND scope=? AND epoch=CAST(? AS BIGINT) AND (length(id)<CAST(? AS INTEGER) OR (length(id)=CAST(? AS INTEGER) AND id<?)) ORDER BY length(id) DESC,id DESC LIMIT CAST(? AS INTEGER)",&[t.scope.key(),t.scope.epoch.to_string(),t.id.len().to_string(),t.id.len().to_string(),t.id,limit.to_string()])?;
+            let data=e.query("SELECT document FROM yakuma_records WHERE namespace='message' AND scope=? AND epoch=CAST(? AS BIGINT) AND stamp>=CAST(? AS BIGINT) AND (length(id)<CAST(? AS INTEGER) OR (length(id)=CAST(? AS INTEGER) AND id<?)) ORDER BY length(id) DESC,id DESC LIMIT CAST(? AS INTEGER)",&[t.scope.key(),t.scope.epoch.to_string(),t.scope.history_after.unwrap_or(i64::MIN).to_string(),t.id.len().to_string(),t.id.len().to_string(),t.id,limit.to_string()])?;
             data.iter().map(|s|serde_json::from_str(s).map_err(Into::into)).collect()
         }).await
     }
@@ -758,6 +787,7 @@ impl Store {
                 } else if !excluded.contains(&v.id)
                     && snowflake_lt(&v.id, &older_than)
                     && let Some(m) = e.get::<Message>("message", &v.id)?
+                    && t.scope.history_after.is_none_or(|at| m.created_at >= at)
                 {
                     matches.push(Match {
                         id: v.id,
@@ -843,52 +873,6 @@ impl Store {
         })
         .await
     }
-    pub async fn usage(&self, model: String, route: String) -> Result<Usage> {
-        self.run(move |e| {
-            let mut total = Usage::default();
-            for v in e.list::<Value>("audit", None)? {
-                let ev = &v["event"];
-                if ev["outcome"] != "received"
-                    || ev["routeId"] != route
-                    || ![
-                        "decide",
-                        "filter_input",
-                        "filter_output",
-                        "draft",
-                        "search_gate",
-                        "answer",
-                    ]
-                    .contains(&ev["stage"].as_str().unwrap_or(""))
-                    || !ev["requestedModel"]
-                        .as_str()
-                        .is_some_and(|m| m.eq_ignore_ascii_case(&model))
-                {
-                    continue;
-                }
-                let u = &ev["data"]["usage"];
-                let input = u["input_tokens"]
-                    .as_u64()
-                    .or_else(|| u["prompt_tokens"].as_u64());
-                let output = u["output_tokens"]
-                    .as_u64()
-                    .or_else(|| u["completion_tokens"].as_u64());
-                let cached = u["input_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .or_else(|| u["prompt_tokens_details"]["cached_tokens"].as_u64())
-                    .unwrap_or(0);
-                if let (Some(i), Some(o)) = (input, output)
-                    && cached <= i
-                {
-                    total.matched += 1;
-                    total.uncached += i - cached;
-                    total.cached += cached;
-                    total.output += o;
-                }
-            }
-            Ok(total)
-        })
-        .await
-    }
     pub async fn records(&self, namespace: &str) -> Result<Vec<Value>> {
         let ns = namespace.to_owned();
         self.run(move |e| e.list(&ns, None)).await
@@ -919,4 +903,18 @@ pub fn private_dir(path: &Path) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+fn open_duckdb(path: &Path) -> Result<duckdb::Connection> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut dirs = std::fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dirs.mode(0o700);
+        }
+        dirs.create(parent)?;
+    }
+    Ok(duckdb::Connection::open(path)?)
 }

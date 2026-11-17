@@ -2,7 +2,7 @@
 
 Prepared 2026-11-17 (Asia/Hong_Kong, UTC+8). These files are ready to upload as the Discord bot **avatar** and **profile banner**. They have not been applied to any live Discord application.
 
-Character name on assets and in copy: **Yakuma / やくま** only. No kanji for the name has been assigned; do not label this character 厄魔.
+The character's name is written **厄魔** in kanji, read **やくま**, and romanized **Yakuma**.
 
 This is an original character, not an official Grok/xAI mascot and not a redraw of Ani or community Grok娘 designs. Visual design: honey-gold wavy hair in a practical low side ponytail with a gold ribbon, amber/gold eyes, small black horns with gold rings, black/gold high-collar jacket.
 

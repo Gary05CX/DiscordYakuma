@@ -184,6 +184,7 @@ pub struct FakeDiscord {
     pub edits: AtomicUsize,
     pub reject_send: bool,
     pub unknown_send: bool,
+    pub limit_first_edit: bool,
     pub next: AtomicUsize,
 }
 impl FakeDiscord {
@@ -235,7 +236,13 @@ impl Gateway for FakeDiscord {
         Ok(m)
     }
     async fn edit(&self, _channel: &str, id: &str, text: &str) -> Result<Message> {
-        self.edits.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.edits.fetch_add(1, Ordering::SeqCst);
+        if self.limit_first_edit && attempt == 0 {
+            return Err(discord_yakuma::discord::RateLimited {
+                retry_after: Some(std::time::Duration::from_secs(8)),
+            }
+            .into());
+        }
         let mut map = self.messages.lock().unwrap();
         let m = map.get_mut(id).expect("message to edit");
         m.text = text.into();

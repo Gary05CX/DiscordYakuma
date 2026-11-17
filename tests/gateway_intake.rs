@@ -338,3 +338,121 @@ async fn control_queue_does_not_drop_work_when_saturated() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn queued_guild_message_and_authorized_dm_survive_a_restart() {
+    use discord_yakuma::{config::Database, journal::Journal, store::Store};
+
+    let (dir, mut dispatcher, _probe, store) = harness([CHANNEL.to_owned()].into()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let mut blockers = Vec::new();
+    for key in [
+        format!("channel:{GUILD}:{CHANNEL}"),
+        format!("dm-import:{USER}"),
+    ] {
+        let gate = gate.clone();
+        blockers.push(
+            dispatcher
+                .scheduler()
+                .submit(
+                    key,
+                    Duration::from_secs(60),
+                    Box::pin(async move {
+                        let _permit = gate.acquire().await?;
+                        Ok(())
+                    }),
+                )
+                .unwrap(),
+        );
+    }
+
+    dispatcher.dispatch(
+        "CHANNEL_CREATE",
+        json!({"id":CHANNEL,"guild_id":GUILD,"type":0,"nsfw":false}),
+    );
+    dispatcher.dispatch(
+        "MESSAGE_CREATE",
+        allowlisted_message(CHANNEL, Some(GUILD), Some(0), "guild fixture"),
+    );
+    dispatcher.dispatch(
+        "MESSAGE_CREATE",
+        allowlisted_message(DM, None, Some(1), "DM fixture"),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.pending().await.unwrap().len() == 1
+                && store.pending_dms().await.unwrap().len() == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("receipts should persist before their lanes are free");
+
+    dispatcher.scheduler().shutdown();
+    for ticket in blockers {
+        ticket.done.await.unwrap();
+    }
+    drop(dispatcher);
+    drop(store);
+
+    let store = Store::open(Database::Duckdb(dir.path().join("yakuma.duckdb")))
+        .await
+        .unwrap();
+    let _journal = Journal::open(dir.path().join("inbox"), store.clone())
+        .await
+        .unwrap();
+    store.recover().await.unwrap();
+    assert_eq!(
+        store.pending().await.unwrap()[0].message.text,
+        "guild fixture"
+    );
+    assert_eq!(
+        store.pending_dms().await.unwrap()[0].input_text.as_deref(),
+        Some("DM fixture")
+    );
+}
+
+#[tokio::test]
+async fn expired_slash_command_gets_busy_and_has_no_late_side_effect() {
+    let (_dir, mut dispatcher, probe, store) = harness(HashSet::new()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let hold = gate.clone();
+    let key = format!("channel:{GUILD}:{CHANNEL}");
+    dispatcher
+        .scheduler()
+        .submit(
+            key.clone(),
+            Duration::from_secs(3600),
+            Box::pin(async move {
+                let _permit = hold.acquire().await?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut interaction = help_interaction();
+    interaction["data"]["name"] = json!("install");
+    tokio::time::pause();
+    dispatcher.dispatch("INTERACTION_CREATE", interaction);
+    while probe.defers.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    while probe.edits.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(probe.edits.lock().unwrap()[0].2, BUSY);
+
+    gate.add_permits(1);
+    let barrier = dispatcher
+        .scheduler()
+        .submit(key, Duration::from_secs(10), Box::pin(async { Ok(()) }))
+        .unwrap();
+    barrier.done.await.unwrap();
+    tokio::time::resume();
+    assert!(store.records("command").await.unwrap().is_empty());
+    assert!(store.scope(CHANNEL).await.unwrap().is_none());
+}

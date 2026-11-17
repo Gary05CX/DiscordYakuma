@@ -42,7 +42,7 @@ An original bot gijinka for this project:
 | Props | None typical | X-marked greataxe | None |
 | Mood | Companion / official 3D | Often flashier, little-devil, edgier | Warm, reliable, mildly teasing |
 
-Name used: **Yakuma / やくま** only. No claim that the official or community name is 厄魔.
+The bot's character name is written **厄魔** in kanji, read **やくま**, and romanized **Yakuma**.
 
 ## How the images were made
 
