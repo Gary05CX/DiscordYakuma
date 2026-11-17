@@ -4,6 +4,8 @@ Yakuma／やくま 是以 [DiscordBigFatFish](https://github.com/Gary05CX/Discor
 
 這不是官方 Grok 吉祥物。性格是張揚、毒舌、愛玩梗、尺度較寬、偏小惡魔、說話比較衝；不會把每一句都變成罵人，也不承諾「無限制」內容或繞過模型安全規則。面向臺灣讀者的用語、繁體用字與細節 UX 沿用大肥魚原始碼，不會改成粵語客服口吻；只有使用者這一輪明確使用其他語言或香港粵語時，才依原作規則配合。
 
+本專案由 Grok Bot 協助完成，執行時使用 [xAI](https://x.ai) Grok。它不是 xAI、Grok 或 Discord 的官方產品。
+
 ## 形象
 
 請把下列檔案上傳到 Discord 應用程式，而不是直接啟動後自動覆蓋：
@@ -40,12 +42,18 @@ Yakuma／やくま 是以 [DiscordBigFatFish](https://github.com/Gary05CX/Discor
 
 ## 安裝與執行
 
-需要 Rust 1.88+（本倉 `rust-version`）、Discord bot token，以及 xAI API key。預設資料寫入 `.yakuma/`，請勿指向其他 bot 的資料庫或憑證。
+需要 Rust 1.88+（本倉 `rust-version`）。預設資料寫入 `.yakuma/`，請勿指向其他 bot 的資料庫或憑證。Ubuntu 逐步安裝、發行版編譯與 systemd 範例見 [`docs/ubuntu-install.md`](docs/ubuntu-install.md)。那份文件同樣不會替你部署或啟動 bot。
+
+你還需要自行填入（不要把真實值提交到 git）：
+
+- 必填：`DISCORD_TOKEN`、`DISCORD_APPLICATION_ID`、`XAI_API_KEY`（或 `LLM_API_KEY`）
+- 選填：`DISCORD_TEST_GUILD_ID`、`config.json` 的 `rememberAllowedUserIds`、`SEARXNG_URL`、`PEER_BOT_IDS`，以及不使用預設 DuckDB 時的 `DATABASE_URL` / `DUCKDB_PATH`
 
 ```bash
 cp .env.example .env
-# 編輯 .env，填入你自己的 DISCORD_TOKEN 與 XAI_API_KEY
-# 可選：cp config.example.json config.json，並設定 rememberAllowedUserIds
+cp config.example.json config.json
+# 編輯 .env，填入你自己的 DISCORD_TOKEN、DISCORD_APPLICATION_ID 與 XAI_API_KEY
+# 可選：在 config.json 設定 rememberAllowedUserIds
 set -a && source .env && set +a
 cargo run -- config-check
 cargo run -- migrate
@@ -63,7 +71,7 @@ cargo run -- commands --scope guild --dry-run
 - `replay-journal`：重放本機 journal spool
 - `run`：連接 Discord（需明確執行，測試不會自動啟動）
 
-更完整的環境變數與設定欄位說明見 [`docs/configuration.md`](docs/configuration.md)。功能對照與缺口見 [`docs/PARITY.md`](docs/PARITY.md)。
+更完整的環境變數與設定欄位說明見 [`docs/configuration.md`](docs/configuration.md)。Ubuntu 安裝步驟見 [`docs/ubuntu-install.md`](docs/ubuntu-install.md)。功能對照與缺口見 [`docs/PARITY.md`](docs/PARITY.md)。
 
 ## 測試
 
