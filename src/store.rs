@@ -339,6 +339,11 @@ impl Engine {
     }
 }
 fn pg_sql(sql: &str) -> String {
+    // The shared statements bind numbers as text. A direct CAST makes Postgres
+    // infer int8/int4 and the typed driver then rejects the string.
+    let sql = sql
+        .replace("CAST(? AS BIGINT)", "CAST(CAST(? AS TEXT) AS BIGINT)")
+        .replace("CAST(? AS INTEGER)", "CAST(CAST(? AS TEXT) AS INTEGER)");
     let mut i = 0;
     sql.chars()
         .map(|c| {
