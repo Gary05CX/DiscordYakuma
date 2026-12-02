@@ -208,10 +208,16 @@ impl Dispatcher {
             journal: journal.clone(),
             discord: rest.clone(),
             context,
-            conversation,
+            conversation: conversation.clone(),
             peers: config.peers.clone(),
         };
         let commands = Commands {
+            catchup: Some(Arc::new(crate::catchup::Catchup {
+                discord: rest.clone(),
+                conversation,
+                peers: config.peers.ids.clone(),
+                guards: Default::default(),
+            })),
             config: config.clone(),
             store: store.clone(),
             journal,
@@ -678,6 +684,7 @@ impl Dispatcher {
             "help",
             "author",
             "usage",
+            "catchup",
         ]
         .contains(&name)
         {
@@ -694,13 +701,14 @@ impl Dispatcher {
         };
         let application = data["application_id"].as_str().unwrap_or("").to_owned();
         let guild = data["guild_id"].as_str().map(str::to_owned);
-        let private = guild.is_some();
+        let is_catchup = name == "catchup";
+        let private = guild.is_some() && !is_catchup;
         let mut c = data["channel"].clone();
         if let Some(g) = &guild {
             c["guild_id"] = json!(g);
         }
         let scope = observation(&c).or_else(|| self.channels.get(&channel).cloned());
-        let kind = if scope.is_some() {
+        let kind = if scope.is_some() && (!is_catchup || c["type"].as_u64() == Some(0)) {
             ChannelKind::GuildText
         } else if guild.is_none() && (c["type"] == 1 || data["context"] == 1) {
             ChannelKind::Dm
@@ -728,7 +736,15 @@ impl Dispatcher {
                     .unwrap_or("使用者")
                     .into(),
                 command_name: name.into(),
-                occurred_at: now(),
+                occurred_at: if is_catchup {
+                    data["id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|id| ((id >> 22) + 1_420_070_400_000) as i64)
+                        .unwrap_or_else(now)
+                } else {
+                    now()
+                },
                 input_text: data["data"]["options"]
                     .as_array()
                     .into_iter()
@@ -740,9 +756,22 @@ impl Dispatcher {
             scope,
             channel_kind: kind,
             manage_channels: member_perms & 16 != 0 || member_perms & 8 != 0,
-            bot_view: bot_perms & 1024 != 0 || bot_perms & 8 != 0,
+            bot_view: bot_perms & 1024 != 0 || !is_catchup && bot_perms & 8 != 0,
             bot_send: bot_perms & 2048 != 0 || bot_perms & 8 != 0,
-            bot_history: bot_perms & 65536 != 0 || bot_perms & 8 != 0,
+            bot_history: bot_perms & 65536 != 0 || !is_catchup && bot_perms & 8 != 0,
+            member_view: member_perms & 1024 != 0,
+            member_history: member_perms & 65536 != 0,
+            hours: data["data"]["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["name"] == "hours")
+                .map(|v| {
+                    v["value"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0)
+                }),
         };
         let rest = self.rest.clone();
         let commands = self.services.commands.clone();
@@ -756,7 +785,10 @@ impl Dispatcher {
         let (ack_tx, ack_rx) = oneshot::channel();
         let (started_tx, started_rx) = oneshot::channel();
 
-        let key = if let Some(g) = guild {
+        // Catch-up has its own immediate single-flight guard, not a queued channel lane.
+        let key = if is_catchup {
+            format!("catchup:{id}")
+        } else if let Some(g) = guild {
             format!("channel:{g}:{channel}")
         } else {
             format!("dm-import:{}", r.invocation.actor_id)
@@ -778,7 +810,7 @@ impl Dispatcher {
                         set.remove(&channel);
                     }
                 }
-                if let Some(reply) = result.reply {
+                if let Some(reply) = result.public.or(result.reply) {
                     let response =
                         edit_interaction(&rest, probe.as_deref(), &application, &token, &reply)
                             .await;
@@ -881,6 +913,9 @@ async fn process_dm(
         bot_view: false,
         bot_send: false,
         bot_history: false,
+        member_view: false,
+        member_history: false,
+        hours: None,
     };
     if let Some(reply) = commands.execute(&request).await?.reply {
         let sent = if let Some(probe) = probe {

@@ -109,6 +109,64 @@ impl Default for Failover {
         }
     }
 }
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct CatchupLimits {
+    pub enabled: bool,
+    pub max_hours: usize,
+    pub min_messages: usize,
+    pub max_messages: usize,
+    pub page_cap: usize,
+    pub single_pass_chars: usize,
+    pub max_chunks: usize,
+    pub max_reply_chars: usize,
+    pub include_peer_bots: bool,
+    pub persist_fetched: bool,
+    pub cooldown_seconds: usize,
+    pub max_concurrent: usize,
+    pub max_runs_per_channel_per_hour: usize,
+    pub timezone: String,
+}
+impl Default for CatchupLimits {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hours: 12,
+            min_messages: 5,
+            max_messages: 600,
+            page_cap: 10,
+            single_pass_chars: 20000,
+            max_chunks: 4,
+            max_reply_chars: 1900,
+            include_peer_bots: true,
+            persist_fetched: true,
+            cooldown_seconds: 120,
+            max_concurrent: 2,
+            max_runs_per_channel_per_hour: 12,
+            timezone: "Asia/Hong_Kong".into(),
+        }
+    }
+}
+impl CatchupLimits {
+    pub fn validate(&self) -> Result<()> {
+        for (value, min, max) in [
+            (self.max_hours, 1, 24),
+            (self.min_messages, 1, 50),
+            (self.max_messages, 50, 2000),
+            (self.page_cap, 1, 30),
+            (self.single_pass_chars, 4000, 60000),
+            (self.max_chunks, 1, 8),
+            (self.max_reply_chars, 500, 1990),
+            (self.cooldown_seconds, 0, 3600),
+            (self.max_concurrent, 1, 8),
+            (self.max_runs_per_channel_per_hour, 1, 120),
+        ] {
+            ensure!((min..=max).contains(&value), "invalid catchup limits");
+        }
+        crate::catchup::Timezone::load(&self.timezone)?;
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FileConfig {
@@ -117,6 +175,7 @@ pub struct FileConfig {
     pub model_defaults: Tuning,
     pub failover: Failover,
     pub conversation: ConversationLimits,
+    pub catchup: CatchupLimits,
 }
 #[derive(Clone)]
 pub struct Route {
@@ -147,6 +206,7 @@ pub struct Config {
     pub routes: Vec<Route>,
     pub failover: Failover,
     pub limits: ConversationLimits,
+    pub catchup: CatchupLimits,
     pub allowed_memory_users: HashSet<String>,
     pub peers: Peers,
     pub embedding: Option<Route>,
@@ -197,8 +257,11 @@ impl FileConfig {
             );
             return Ok(Self::default());
         }
-        serde_json::from_slice(&std::fs::read(path).context("configuration unreadable")?)
-            .map_err(|_| anyhow::anyhow!("invalid configuration JSON or unsupported field"))
+        let config: Self =
+            serde_json::from_slice(&std::fs::read(path).context("configuration unreadable")?)
+                .map_err(|_| anyhow::anyhow!("invalid configuration JSON or unsupported field"))?;
+        config.catchup.validate()?;
+        Ok(config)
     }
 }
 impl Config {
@@ -217,6 +280,7 @@ impl Config {
             "invalid rememberAllowedUserIds"
         );
         file.model_defaults.validate()?;
+        file.catchup.validate()?;
         let limits = file.conversation;
         ensure!(
             (1..=50).contains(&limits.history_messages)
@@ -419,6 +483,7 @@ impl Config {
             routes,
             failover: file.failover,
             limits,
+            catchup: file.catchup,
             allowed_memory_users: file.remember_allowed_user_ids,
             peers: Peers {
                 ids: peer_ids,

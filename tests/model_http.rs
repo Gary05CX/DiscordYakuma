@@ -125,6 +125,54 @@ async fn ask(
         .await
 }
 #[tokio::test]
+async fn catchup_stages_use_full_budget_retry_schema_and_redact_usage_audit() {
+    let summary = json!({"overview":"SUMMARY_PRIVATE","topics":[],"open":[]});
+    let (server, mut route, task) = setup(vec![
+        reply(complete(
+            "{\"overview\":\"bad\",\"topics\":[],\"open\":[],\"unknown\":true}",
+        )),
+        reply(complete(&summary.to_string())),
+        reply(complete(&summary.to_string())),
+        reply(complete(&summary.to_string())),
+    ])
+    .await;
+    route.tuning.max_output_tokens = Some(4000);
+    route.tuning.control_max_tokens = Some(200);
+    route.tuning.review_max_tokens = Some(300);
+    let model = XaiModel::new(vec![route], Failover::default()).unwrap();
+    let log = common::AuditLog::default();
+    let audit = discord_yakuma::catchup::RedactingAudit(&log);
+    for stage in ["catchup", "catchup_map", "catchup_reduce"] {
+        model
+            .json(
+                stage,
+                "neutral",
+                &json!([{"x":"TRANSCRIPT_PRIVATE"}]),
+                Shape::Catchup { messages: 1 },
+                &audit,
+                &NoScope,
+            )
+            .await
+            .unwrap();
+    }
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls.iter().all(|v| v["max_output_tokens"] == 4000));
+    assert_eq!(calls[0]["reasoning"]["effort"], "high");
+    let events = log.0.lock().unwrap();
+    let encoded = serde_json::to_string(&*events).unwrap();
+    assert!(!encoded.contains("PRIVATE"));
+    let received = events.iter().find(|e| e.outcome == "received").unwrap();
+    assert_eq!(received.data["usage"]["input_tokens"], 100);
+    assert!(received.data.get("output").is_none());
+    assert!(
+        discord_yakuma::pricing::Meter::from_response(&received.data, "https://api.x.ai/v1")
+            .is_some()
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn responses_payload_stage_profiles_retry_recovery_raw_usage_and_safe_audit() {
     let mut incomplete = complete("");
     incomplete["status"] = json!("incomplete");

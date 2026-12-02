@@ -141,6 +141,9 @@ pub struct CommandResult {
     pub outcome: String,
     pub code: String,
     pub reply: Option<String>,
+    /// Delivered separately; never copied to the command journal or database.
+    #[serde(skip)]
+    pub public: Option<String>,
     pub changed: Option<bool>,
     pub enabled: Option<bool>,
 }
@@ -150,6 +153,7 @@ impl CommandResult {
             outcome: outcome.into(),
             code: code.into(),
             reply: Some(reply.into()),
+            public: None,
             changed: None,
             enabled: None,
         }

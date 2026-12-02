@@ -38,6 +38,9 @@ fn request(
         bot_view: true,
         bot_send: true,
         bot_history: true,
+        member_view: true,
+        member_history: true,
+        hours: None,
     }
 }
 #[tokio::test]
@@ -52,6 +55,7 @@ async fn manual_import_allowlist_authorized_global_dm_and_local_epoch_scope_are_
         store: store.clone(),
         journal: journal.clone(),
         embedder: Some(embeddings.clone()),
+        catchup: None,
     };
     let channel = scope("333000000000000002");
     let denied = request("denied", "remember", None, OTHER, Some("不得匯入"));
@@ -197,6 +201,7 @@ async fn install_permissions_errors_uninstall_history_and_stale_age_isolation() 
         store: store.clone(),
         journal: journal.clone(),
         embedder: None,
+        catchup: None,
     };
     let channel = scope("333000000000000002");
     let mut r = request("1", "install", Some(channel.clone()), USER, None);
@@ -378,7 +383,8 @@ fn command_definitions_and_unicode_chunks_match_reference() {
             "remember",
             "help",
             "author",
-            "usage"
+            "usage",
+            "catchup"
         ]
     );
     assert_eq!(c[0]["default_member_permissions"], "16");
@@ -407,6 +413,7 @@ async fn plain_dm_scope_admission_can_be_tested_without_discord_or_generation() 
         store: store.clone(),
         journal,
         embedder: Some(Arc::new(FakeEmbeddings::default())),
+        catchup: None,
     };
     let mut r = request("dm-denied", "remember", None, OTHER, Some("資料"));
     r.manage_channels = true;
@@ -486,6 +493,7 @@ async fn usage_with_missing_response_data_reports_only_known_counts() {
         store,
         journal: journal.clone(),
         embedder: None,
+        catchup: None,
     };
     let channel = scope("333000000000000010");
     let mut expected = request("1", "usage", Some(channel), USER, None);

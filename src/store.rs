@@ -324,11 +324,12 @@ impl Engine {
                     v["outcome"] = json!(result.outcome);
                     v["result"] = json!(result);
                     v["completedAt"] = json!(now());
-                    v["replyStatus"] = if result.reply.is_some() {
-                        json!("pending")
-                    } else {
-                        Value::Null
-                    };
+                    v["replyStatus"] =
+                        if result.reply.is_some() || result.code.starts_with("catchup_") {
+                            json!("pending")
+                        } else {
+                            Value::Null
+                        };
                     self.put("command", id, "", 0, now(), &v)?;
                 }
             }
