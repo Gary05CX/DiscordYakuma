@@ -13,6 +13,22 @@
     "quotaCooldownSeconds": 300,
     "failureCooldownSeconds": 30
   },
+  "catchup": {
+    "enabled": true,
+    "maxHours": 12,
+    "minMessages": 5,
+    "maxMessages": 600,
+    "pageCap": 10,
+    "singlePassChars": 20000,
+    "maxChunks": 4,
+    "maxReplyChars": 1900,
+    "includePeerBots": true,
+    "persistFetched": true,
+    "cooldownSeconds": 120,
+    "maxConcurrent": 2,
+    "maxRunsPerChannelPerHour": 12,
+    "timezone": "Asia/Hong_Kong"
+  },
   "conversation": {
     "historyMessages": 20,
     "memoryResults": 5,

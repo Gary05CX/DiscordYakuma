@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use discord_yakuma::{
-    commands::registration,
-    config::Config,
+    commands::registration_with_catchup,
+    config::{Config, FileConfig},
     discord::DiscordRest,
     journal::{Journal, JournalError},
     runtime,
@@ -57,7 +57,12 @@ async fn execute() -> Result<()> {
                 "Usage: commands --scope guild|global [--dry-run]"
             );
             let global = scope == Some("global");
-            let payload = registration(global);
+            let config_path = std::env::var("BOT_CONFIG_PATH").ok();
+            let file = FileConfig::load(
+                std::path::Path::new(config_path.as_deref().unwrap_or("config.json")),
+                config_path.is_some(),
+            )?;
+            let payload = registration_with_catchup(global, &file.catchup);
             if args.iter().any(|a| a == "--dry-run") {
                 println!(
                     "{}",
