@@ -73,6 +73,16 @@ async fn harness(
         store: store.clone(),
         journal,
         embedder: Some(embedder),
+        catchup: Some(Arc::new(discord_yakuma::catchup::Catchup {
+            discord: Arc::new(FakeDiscord::default()),
+            conversation: Arc::new(Conversation {
+                model: Arc::new(Scripted::new(vec![])),
+                search: None,
+                memory: None,
+            }),
+            peers: Default::default(),
+            guards: Default::default(),
+        })),
     };
     let probe = Arc::new(IoProbe::default());
     let dispatcher = Dispatcher::for_tests(
@@ -152,6 +162,27 @@ async fn wait_until(mut ok: impl FnMut() -> bool, seconds: u64, label: &str) {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn catchup_defers_publicly_edits_original_and_journals_no_reply() {
+    let (_dir, mut dispatcher, probe, store) = harness(HashSet::new()).await;
+    let mut interaction = help_interaction();
+    interaction["data"]["name"] = json!("catchup");
+    interaction["member"]["permissions"] = json!("66560");
+    dispatcher.dispatch("INTERACTION_CREATE", interaction);
+    wait_until(
+        || !probe.edits.lock().unwrap().is_empty(),
+        5,
+        "catchup reply missing",
+    )
+    .await;
+    assert!(!probe.defers.lock().unwrap()[0].2);
+    assert!(probe.edits.lock().unwrap()[0].2.contains("沒有新訊息"));
+    let saved = store.records("command").await.unwrap();
+    assert_eq!(saved[0]["result"]["code"], "catchup_empty");
+    assert_eq!(saved[0]["result"]["reply"], Value::Null);
+    assert!(saved[0]["result"].get("public").is_none());
 }
 
 #[test]

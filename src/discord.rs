@@ -13,6 +13,8 @@ pub trait Gateway: Send + Sync {
     fn bot_id(&self) -> &str;
     async fn inspect(&self, scope: &Scope) -> Result<Option<Scope>>;
     async fn history(&self, channel: &str, before: &str, limit: usize) -> Result<Vec<Message>>;
+    /// Unfiltered REST page, newest first. Catch-up owns pagination and 429 retries.
+    async fn history_page(&self, channel: &str, before: &str, limit: usize) -> Result<Vec<Value>>;
     async fn send(&self, channel: &str, reference: &str, text: &str) -> Result<Message>;
     async fn edit(&self, channel: &str, id: &str, text: &str) -> Result<Message>;
     async fn find_thinking(
@@ -230,6 +232,16 @@ pub fn observation(v: &Value) -> Option<Scope> {
         installed_at: None,
     })
 }
+pub fn history_eligible(v: &Value, bot: &str, peers: &HashSet<String>) -> bool {
+    v["webhook_id"].is_null()
+        && matches!(v["type"].as_u64(), Some(0 | 19))
+        && (!v["author"]["bot"].as_bool().unwrap_or(false)
+            || v["author"]["id"] == bot
+            || v["author"]["id"]
+                .as_str()
+                .is_some_and(|id| peers.contains(id)))
+        && v["content"] != THINKING
+}
 pub fn snapshot(v: &Value, bot: &str) -> Result<Message> {
     let author = &v["author"];
     let id = author["id"].as_str().context("message author")?;
@@ -354,18 +366,22 @@ impl Gateway for DiscordRest {
             .as_array()
             .context("Discord history")?
             .iter()
-            .filter(|v| {
-                v["webhook_id"].is_null()
-                    && matches!(v["type"].as_u64(), Some(0 | 19))
-                    && (!v["author"]["bot"].as_bool().unwrap_or(false)
-                        || v["author"]["id"] == self.bot_id
-                        || v["author"]["id"]
-                            .as_str()
-                            .is_some_and(|id| self.peers.contains(id)))
-                    && v["content"] != THINKING
-            })
+            .filter(|v| history_eligible(v, &self.bot_id, &self.peers))
             .filter_map(|v| snapshot(v, &self.bot_id).ok())
             .collect())
+    }
+    async fn history_page(&self, channel: &str, before: &str, limit: usize) -> Result<Vec<Value>> {
+        let raw = self
+            .request_once(
+                Method::GET,
+                &format!(
+                    "/channels/{channel}/messages?before={before}&limit={}",
+                    limit.min(100)
+                ),
+                None,
+            )
+            .await?;
+        Ok(raw.as_array().context("Discord history")?.clone())
     }
     async fn send(&self, channel: &str, reference: &str, text: &str) -> Result<Message> {
         let raw=self.request(Method::POST,&format!("/channels/{channel}/messages"),Some(&json!({"content":text,"nonce":reference,"enforce_nonce":true,"message_reference":{"message_id":reference,"fail_if_not_exists":true},"allowed_mentions":{"parse":[],"replied_user":false},"flags":4}))).await?;
