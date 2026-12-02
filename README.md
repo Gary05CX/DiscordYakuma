@@ -71,6 +71,8 @@ cargo run -- commands --scope guild --dry-run
 - `replay-journal`：重放本機 journal spool
 - `run`：連接 Discord（需明確執行，測試不會自動啟動）
 
+`/catchup`（懶人包）預設啟用，在伺服器文字頻道公開整理你上次發言後最多 12 小時的訊息；可用 `hours` 指定時數。需要檢視頻道及讀取歷史權限。預設會透過現有儲存路徑補存合資格訊息，摘要及逐字稿不寫入模型稽核或指令結果。
+
 更完整的環境變數與設定欄位說明見 [`docs/configuration.md`](docs/configuration.md)。Ubuntu 安裝步驟見 [`docs/ubuntu-install.md`](docs/ubuntu-install.md)。功能對照與缺口見 [`docs/PARITY.md`](docs/PARITY.md)。
 
 ## 測試
@@ -88,3 +90,10 @@ cargo test --all-targets
 - 不要把現有 bot 的 token、資料庫或 spool 目錄複製到這裡
 - 日誌與失敗訊息避免傾印 HTTP／SQL 內容
 - 本專案不會幫你部署或在遠端主機啟動 bot
+
+
+## License
+
+Copyright (C) 2026 Gary05CX
+
+This program is free software under the GNU General Public License v3.0 (SPDX: GPL-3.0-only). See [LICENSE](LICENSE) for the full terms.

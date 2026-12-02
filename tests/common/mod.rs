@@ -213,6 +213,22 @@ impl Gateway for FakeDiscord {
             .cloned()
             .unwrap_or_default())
     }
+    async fn history_page(&self, channel: &str, before: &str, limit: usize) -> Result<Vec<Value>> {
+        self.history_calls.fetch_add(1, Ordering::SeqCst);
+        let mut messages = self
+            .history
+            .lock()
+            .unwrap()
+            .get(channel)
+            .cloned()
+            .unwrap_or_default();
+        messages.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+        Ok(messages.into_iter().filter(|m| discord_yakuma::store::snowflake_lt(&m.id, before)).take(limit).map(|m| json!({
+            "id":m.id,"content":m.text,"type":0,"author":{"id":m.author_id,"global_name":m.author,"bot":m.is_bot},
+            "timestamp":chrono::DateTime::from_timestamp_millis(m.created_at).unwrap().to_rfc3339(),
+            "message_reference":{"message_id":m.reference_id},"attachments":[]
+        })).collect())
+    }
     async fn send(&self, _channel: &str, reference: &str, text: &str) -> Result<Message> {
         self.sends.fetch_add(1, Ordering::SeqCst);
         if self.reject_send {
