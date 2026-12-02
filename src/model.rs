@@ -28,6 +28,7 @@ impl ScopeGuard for NoScope {
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
     Decision,
+    Catchup { messages: usize },
     Verdict,
     Public,
     Answer,
@@ -45,6 +46,7 @@ impl Shape {
         };
         let keys = |allowed: &[&str]| o.keys().all(|k| allowed.contains(&k.as_str()));
         match self {
+            Self::Catchup { messages } => crate::catchup::validate_catchup(v, messages),
             Self::Decision => {
                 o.len() == 2
                     && keys(&["action", "reason"])

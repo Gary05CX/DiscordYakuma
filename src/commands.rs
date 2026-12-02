@@ -24,8 +24,11 @@ pub struct CommandRequest {
     pub bot_view: bool,
     pub bot_send: bool,
     pub bot_history: bool,
+    pub member_view: bool,
+    pub member_history: bool,
+    pub hours: Option<usize>,
 }
-pub const HELP: &str = "我是厄魔（やくま／Yakuma），會參考頻道前文陪你聊天的小惡魔。提及或回覆我就能聊天。\n具備管理頻道權限可用 `/install` 開啟自動回覆，或 `/uninstall` 關閉。\n白名單使用者可用 `/remember content:資料` 寫入參考資料，也可在 DM 直接貼上共用資料。\n`/usage` 私下查詢模型用量及費用估算。`/author` 查看作者網站。\n\nhttps://ai-discord-bot.gary05cx.com/";
+pub const HELP: &str = "我是厄魔（やくま／Yakuma），會參考頻道前文陪你聊天的小惡魔。提及或回覆我就能聊天。\n具備管理頻道權限可用 `/install` 開啟自動回覆，或 `/uninstall` 關閉。\n白名單使用者可用 `/remember content:資料` 寫入參考資料，也可在 DM 直接貼上共用資料。\n`/catchup` 公開整理你上次發言後的懶人包（最多 12 小時），可用 hours 指定時數。\n`/usage` 私下查詢模型用量及費用估算。`/author` 查看作者網站。\n\nhttps://ai-discord-bot.gary05cx.com/";
 pub fn split_memory(content: &str) -> Vec<String> {
     let chars: Vec<_> = content.trim().chars().collect();
     let mut chunks = vec![];
@@ -52,6 +55,7 @@ pub struct Commands {
     pub store: Store,
     pub journal: Journal,
     pub embedder: Option<Arc<dyn Embeddings>>,
+    pub catchup: Option<Arc<crate::catchup::Catchup>>,
 }
 impl Commands {
     pub async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
@@ -64,12 +68,35 @@ impl Commands {
             "install" | "uninstall" => self.install(request).await?,
             "remember" => self.remember(request).await?,
             "usage" => self.usage(request).await,
+            "catchup" => {
+                if let Some(catchup) = &self.catchup {
+                    match catchup
+                        .run(
+                            request,
+                            &self.config.catchup,
+                            &self.store,
+                            self.journal.sink(&request.invocation.id, true).as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(error) if error.is::<JournalError>() => return Err(error),
+                        Err(_) => crate::catchup::result(
+                            "catchup_failed",
+                            "暫時無法整理懶人包，請稍後再試。",
+                        ),
+                    }
+                } else {
+                    crate::catchup::result("catchup_failed", "懶人包功能未啟用。")
+                }
+            }
             "help" => CommandResult::new("succeeded", "help_returned", HELP),
             "author" => CommandResult::new("succeeded", "author_returned", "https://gary05cx.com/"),
             _ => CommandResult {
                 outcome: "ignored".into(),
                 code: "unsupported_command".into(),
                 reply: None,
+                public: None,
                 changed: None,
                 enabled: None,
             },
@@ -424,6 +451,12 @@ impl Commands {
 
 /// Raw registration JSON is also used by the offline dry-run and fixture tests.
 pub fn registration(global: bool) -> Vec<Value> {
+    registration_with_catchup(global, &crate::config::CatchupLimits::default())
+}
+pub fn registration_with_catchup(
+    global: bool,
+    catchup: &crate::config::CatchupLimits,
+) -> Vec<Value> {
     let mut commands = vec![
         json!({"name":"install","description":"開啟本頻道的聊天記憶與自動回覆","default_member_permissions":"16","contexts":[0]}),
         json!({"name":"uninstall","description":"關閉本頻道的自動回覆，改用提及或回覆 Bot","default_member_permissions":"16","contexts":[0]}),
@@ -432,6 +465,13 @@ pub fn registration(global: bool) -> Vec<Value> {
         json!({"name":"author","description":"查看作者網站","contexts":[0]}),
         json!({"name":"usage","description":"查詢 Yakuma 累積的美元費用估算","default_member_permissions":null,"contexts":[0]}),
     ];
+    if catchup.enabled {
+        let description = format!(
+            "整理你上次發言後頻道的懶人包（最多 {} 小時）",
+            catchup.max_hours
+        );
+        commands.push(json!({"name":"catchup","description":description,"name_localizations":{"zh-TW":"懶人包"},"description_localizations":{"zh-TW":description},"contexts":[0],"options":[{"type":4,"name":"hours","description":"指定最近幾小時，忽略上次發言時間","required":false,"min_value":1,"max_value":catchup.max_hours}]}));
+    }
     for c in &mut commands {
         if global {
             c["integration_types"] = json!([0]);
